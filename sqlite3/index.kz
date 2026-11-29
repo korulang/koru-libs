@@ -193,7 +193,12 @@ threadlocal var pool: std.StringHashMapUnmanaged(*Connection) = .{};
         return .{ .db = kv.value };
     }
     var db: ?*c.sqlite3 = null;
-    const rc = c.sqlite3_open(path.ptr, &db);
+    // sqlite3_open wants a C string; a koru `string` is a slice with no
+    // sentinel — same dupeZ `open` already does (frag-string-is-not-
+    // nul-terminated). conn.path's dupe below is a pool key, not C text.
+    const zpath = std.heap.page_allocator.dupeZ(u8, path) catch unreachable;
+    defer std.heap.page_allocator.free(zpath);
+    const rc = c.sqlite3_open(zpath.ptr, &db);
     if (rc != c.SQLITE_OK) {
         const msg = c.sqlite3_errmsg(db);
         _ = c.sqlite3_close(db);
@@ -340,7 +345,10 @@ fn batchStmt(conn: *Connection, h: *c.sqlite3, kind: BatchKind) ?*c.sqlite3_stmt
     };
     if (slot.* == null) {
         var st: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(h, sql.ptr, -1, &st, null) != c.SQLITE_OK) return null;
+        // nByte=-1 reads to NUL — `sql` is []const u8 with no sentinel
+        // (frag-string-is-not-nul-terminated); pass the length like the
+        // prepare sites below already do.
+        if (c.sqlite3_prepare_v2(h, sql.ptr, @intCast(sql.len), &st, null) != c.SQLITE_OK) return null;
         slot.* = st;
     }
     return slot.*;
