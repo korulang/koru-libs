@@ -174,7 +174,7 @@ fn hexEncode(bytes: []const u8) []const u8 {
     const alloc = std.heap.page_allocator;
     const msg = std.fmt.allocPrint(alloc, "{d}.{s}", .{ ts, body }) catch
         @panic("openssl: OOM building HMAC input");
-    var digest: [EVP_MAX_MD_SIZE]u8 = undefined;
+    var digest: [c.EVP_MAX_MD_SIZE]u8 = undefined;
     var outlen: c_uint = 0;
     _ = c.HMAC(c.EVP_sha256(), secret.ptr, @intCast(secret.len), msg.ptr, msg.len, &digest, &outlen) orelse
         @panic("openssl: HMAC failed");

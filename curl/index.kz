@@ -193,8 +193,8 @@ pub const Header = struct {
 };
 
 ~pub tor post.with-headers {
-    url: string,
-    body: string,
+    url: string<*@scoped>,
+    body: string<*@scoped>,
     headers: []const Header,
     timeout_ms: ?i32,
     allocator: ?std.mem.Allocator
