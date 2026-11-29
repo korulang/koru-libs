@@ -282,6 +282,17 @@ pub const Header = struct {
 // indistinguishable from koru side: an SSE-fed error body yields zero deltas
 // and reads identically to an empty reply (measured 2026-10-19: OpenRouter
 // 400 "reasoning is mandatory" produced ten 0-byte "empty" strikes).
+// body.text — copy the response body into an owned string that outlives
+// `close`. The raw `body` field is a borrow into curl's buffer; handing it
+// to JSON parsers after close would be use-after-free. Same copy-out rule
+// as yyjson's as.string.
+~pub tor body.text { resp: *Response<open> } -> string
+
+~proc body.text|zig {
+    const alloc = std.heap.page_allocator;
+    return alloc.dupe(u8, resp.body) catch @panic("curl: OOM copying body");
+}
+
 ~pub tor status { resp: *Response<open> } -> i32
 
 ~proc status|zig {
