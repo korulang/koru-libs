@@ -15,8 +15,9 @@
 //   • Sec-WebSocket-Accept is NOT validated (status 101 is checked only).
 //     A MITM that can already break TLS verification is out of scope; the
 //     accept hash adds nothing once the channel is authenticated.
-//   • `message` payload is a BORROW into the conn's buffers — parse or
-//     copy it before the next `recv` (same convention as sse's feed data).
+//   • `message` payload is a BORROW into the conn's message buffer — parse
+//     or copy it before the next `recv` (same convention as sse's feed
+//     data). It is NOT freed by discharge; it dies on the next recv.
 //
 // USAGE:
 //   ~koru/websocket:client.connect(host: "gateway.discord.gg", port: 443,
@@ -341,7 +342,7 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
 // send — one masked frame per call (text opcode=1, binary opcode=2).
 // ============================================================================
 
-~[retain]pub tor client.send { conn: *Client<!open>, opcode: u8, payload: string }
+~[retain]pub tor client.send { conn: *Client<!open>, opcode: u8, payload: string<*@scoped> }
 | ok *Client<open!>
 | err { conn: *Client<open!>, code: c_ulong, msg: string }
 
@@ -423,7 +424,14 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
                         // New data frame mid-fragment: protocol error.
                         return .{ .err = .{ .conn = conn, .code = 1002, .msg = alloc.dupe(u8, "new data frame during fragmented message") catch "protocol error" } };
                     }
-                    return .{ .message = .{ .conn = conn, .opcode = op, .payload = payload } };
+                    // Copy into fbuf BEFORE returning: payload points into
+                    // rbuf, and consumeRbuf's tail-shift would overwrite it
+                    // when the next frame is already buffered (pipelining).
+                    conn.fbuf.clearRetainingCapacity();
+                    conn.fbuf.appendSlice(alloc, payload) catch {
+                        return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "out of memory buffering message") catch "oom" } };
+                    };
+                    return .{ .message = .{ .conn = conn, .opcode = op, .payload = conn.fbuf.items } };
                 }
                 conn.frag_op = op;
                 conn.fbuf.clearRetainingCapacity();
