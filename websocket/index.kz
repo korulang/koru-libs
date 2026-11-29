@@ -67,6 +67,8 @@ const std = @import("std");
 pub const c = @cImport({
     @cInclude("openssl/ssl.h");
     @cInclude("openssl/err.h");
+    @cInclude("sys/socket.h");
+    @cInclude("sys/time.h");
 });
 
 // ============================================================================
@@ -130,18 +132,36 @@ fn sslWriteAll(conn: *Client, data: anytype) !void {
     }
 }
 
-// Ensure rbuf holds at least `need` bytes total; returns false on TLS eof/err.
-fn fillRbuf(conn: *Client, need: usize) bool {
+const Fill = enum { ok, eof, wouldblock, err };
+
+// Ensure rbuf holds at least `need` bytes total.
+fn fillRbuf(conn: *Client, need: usize) Fill {
     const alloc = conn.allocator;
     while (conn.rbuf.items.len < need) {
         const want = @max(need - conn.rbuf.items.len, 4096);
         const old = conn.rbuf.items.len;
-        conn.rbuf.ensureTotalCapacity(alloc, old + want) catch return false;
+        conn.rbuf.ensureTotalCapacity(alloc, old + want) catch return .err;
         const n = c.SSL_read(conn.ssl.?, conn.rbuf.items.ptr + old, @intCast(want));
-        if (n <= 0) return false;
-        conn.rbuf.items.len = old + @as(usize, @intCast(n));
+        if (n > 0) {
+            conn.rbuf.items.len = old + @as(usize, @intCast(n));
+            continue;
+        }
+        return switch (c.SSL_get_error(conn.ssl.?, n)) {
+            c.SSL_ERROR_ZERO_RETURN => .eof,
+            c.SSL_ERROR_WANT_READ, c.SSL_ERROR_WANT_WRITE => .wouldblock,
+            else => .err,
+        };
     }
-    return true;
+    return .ok;
+}
+
+fn setRxTimeout(conn: *Client, ms: ?u32) void {
+    var tv: c.timeval = .{ .tv_sec = 0, .tv_usec = 0 };
+    if (ms) |m| {
+        tv.tv_sec = @intCast(m / 1000);
+        tv.tv_usec = @intCast(m % 1000 * 1000);
+    }
+    _ = c.setsockopt(conn.fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.timeval));
 }
 
 fn consumeRbuf(conn: *Client, n: usize) void {
@@ -319,7 +339,7 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
 
     // Read until the header terminator, then require a 101.
     while (std.mem.indexOf(u8, conn.rbuf.items, "\r\n\r\n") == null) {
-        if (!fillRbuf(conn, conn.rbuf.items.len + 1)) {
+        if (fillRbuf(conn, conn.rbuf.items.len + 1) != .ok) {
             return .{ .err = .{ .code = 0, .msg = "upgrade response read failed" } };
         }
         if (conn.rbuf.items.len > 16384) {
@@ -370,14 +390,35 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
 | close { conn: *Client<open!>, code: u16, reason: []u8 }
 | err { conn: *Client<open!>, code: c_ulong, msg: string }
 
-~proc client.recv|zig {
+// recv.timeout — same as recv but arms SO_RCVTIMEO for `ms` milliseconds;
+// a socket timeout surfaces as `| timeout` carrying the conn back so the
+// caller can run other work (heartbeats, timers) between dispatches.
+~[retain]pub tor client.recv.timeout { conn: *Client<!open>, ms: u32 }
+| message { conn: *Client<open!>, opcode: u8, payload: []u8 }
+| timeout *Client<open!>
+| close { conn: *Client<open!>, code: u16, reason: []u8 }
+| err { conn: *Client<open!>, code: c_ulong, msg: string }
+
+const RecvResult = union(enum) {
+    message: struct { opcode: u8, payload: []u8 },
+    close: struct { code: u16, reason: []u8 },
+    err: struct { code: c_ulong, msg: []const u8 },
+    timeout: void,
+};
+
+fn recvInner(conn: *Client) RecvResult {
     const alloc = conn.allocator;
     while (true) {
-        if (!fillRbuf(conn, conn.rbuf.items.len + 2)) {
-            if (conn.rbuf.items.len == 0) {
-                return .{ .close = .{ .conn = conn, .code = 1006, .reason = &.{} } };
-            }
-            return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "TLS read failed mid-frame") catch "read failed" } };
+        switch (fillRbuf(conn, conn.rbuf.items.len + 2)) {
+            .ok => {},
+            .wouldblock => return .timeout,
+            .eof => {
+                if (conn.rbuf.items.len == 0) {
+                    return .{ .close = .{ .code = 1006, .reason = &.{} } };
+                }
+                return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "TLS read failed mid-frame") catch "read failed" } };
+            },
+            .err => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "TLS read failed") catch "read failed" } },
         }
         const h = conn.rbuf.items;
         const b0 = h[0];
@@ -388,14 +429,18 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
         var len: usize = b1 & 0x7f;
         var hlen: usize = 2;
         if (len == 126) {
-            if (!fillRbuf(conn, 4)) {
-            return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "short extended length") catch "short extended length" } };
-        }
+            switch (fillRbuf(conn, 4)) {
+                .ok => {},
+                .wouldblock => return .timeout,
+                else => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "short extended length") catch "short extended length" } },
+            }
             len = std.mem.readInt(u16, conn.rbuf.items[2..4], .big);
             hlen = 4;
         } else if (len == 127) {
-            if (!fillRbuf(conn, 10)) {
-                return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "short extended length") catch "short extended length" } };
+            switch (fillRbuf(conn, 10)) {
+                .ok => {},
+                .wouldblock => return .timeout,
+                else => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "short extended length") catch "short extended length" } },
             }
             len = @intCast(std.mem.readInt(u64, conn.rbuf.items[2..10], .big));
             hlen = 10;
@@ -403,10 +448,12 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
         if (masked) hlen += 4;
         const total = hlen + len;
         if (total > 16 * 1024 * 1024) {
-            return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "frame too large") catch "frame too large" } };
+            return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "frame too large") catch "frame too large" } };
         }
-        if (!fillRbuf(conn, total)) {
-            return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "incomplete frame") catch "incomplete frame" } };
+        switch (fillRbuf(conn, total)) {
+            .ok => {},
+            .wouldblock => return .timeout,
+            else => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "incomplete frame") catch "incomplete frame" } },
         }
         const frame = conn.rbuf.items;
         var payload = frame[hlen..total];
@@ -421,35 +468,34 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
             0x1, 0x2 => { // text / binary
                 if (fin) {
                     if (conn.frag_op != 0) {
-                        // New data frame mid-fragment: protocol error.
-                        return .{ .err = .{ .conn = conn, .code = 1002, .msg = alloc.dupe(u8, "new data frame during fragmented message") catch "protocol error" } };
+                        return .{ .err = .{ .code = 1002, .msg = alloc.dupe(u8, "new data frame during fragmented message") catch "protocol error" } };
                     }
                     // Copy into fbuf BEFORE returning: payload points into
                     // rbuf, and consumeRbuf's tail-shift would overwrite it
                     // when the next frame is already buffered (pipelining).
                     conn.fbuf.clearRetainingCapacity();
                     conn.fbuf.appendSlice(alloc, payload) catch {
-                        return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "out of memory buffering message") catch "oom" } };
+                        return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "out of memory buffering message") catch "oom" } };
                     };
-                    return .{ .message = .{ .conn = conn, .opcode = op, .payload = conn.fbuf.items } };
+                    return .{ .message = .{ .opcode = op, .payload = conn.fbuf.items } };
                 }
                 conn.frag_op = op;
                 conn.fbuf.clearRetainingCapacity();
                 conn.fbuf.appendSlice(alloc, payload) catch {
-                    return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "out of memory buffering fragment") catch "oom" } };
+                    return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "out of memory buffering fragment") catch "oom" } };
                 };
             },
             0x0 => { // continuation
                 if (conn.frag_op == 0) {
-                    return .{ .err = .{ .conn = conn, .code = 1002, .msg = alloc.dupe(u8, "continuation with no fragmented message") catch "protocol error" } };
+                    return .{ .err = .{ .code = 1002, .msg = alloc.dupe(u8, "continuation with no fragmented message") catch "protocol error" } };
                 }
                 conn.fbuf.appendSlice(alloc, payload) catch {
-                    return .{ .err = .{ .conn = conn, .code = 0, .msg = alloc.dupe(u8, "out of memory buffering fragment") catch "oom" } };
+                    return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "out of memory buffering fragment") catch "oom" } };
                 };
                 if (fin) {
                     const fop = conn.frag_op;
                     conn.frag_op = 0;
-                    return .{ .message = .{ .conn = conn, .opcode = fop, .payload = conn.fbuf.items } };
+                    return .{ .message = .{ .opcode = fop, .payload = conn.fbuf.items } };
                 }
             },
             0x8 => { // close
@@ -460,7 +506,7 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
                     if (payload.len > 2) reason = payload[2..];
                 }
                 conn.closed = true;
-                return .{ .close = .{ .conn = conn, .code = code, .reason = reason } };
+                return .{ .close = .{ .code = code, .reason = reason } };
             },
             0x9 => { // ping → auto-pong, keep reading
                 if (!conn.closed) {
@@ -469,10 +515,30 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
             },
             0xA => {}, // pong — consume silently
             else => {
-                return .{ .err = .{ .conn = conn, .code = 1002, .msg = alloc.dupe(u8, "reserved/unknown opcode") catch "protocol error" } };
+                return .{ .err = .{ .code = 1002, .msg = alloc.dupe(u8, "reserved/unknown opcode") catch "protocol error" } };
             },
         }
     }
+}
+
+~proc client.recv|zig {
+    setRxTimeout(conn, null);
+    return switch (recvInner(conn)) {
+        .message => |m| .{ .message = .{ .conn = conn, .opcode = m.opcode, .payload = m.payload } },
+        .close => |cl| .{ .close = .{ .conn = conn, .code = cl.code, .reason = cl.reason } },
+        .err => |e| .{ .err = .{ .conn = conn, .code = e.code, .msg = e.msg } },
+        .timeout => .{ .err = .{ .conn = conn, .code = 0, .msg = "unexpected timeout" } },
+    };
+}
+
+~proc client.recv.timeout|zig {
+    setRxTimeout(conn, ms);
+    return switch (recvInner(conn)) {
+        .message => |m| .{ .message = .{ .conn = conn, .opcode = m.opcode, .payload = m.payload } },
+        .timeout => .{ .timeout = conn },
+        .close => |cl| .{ .close = .{ .conn = conn, .code = cl.code, .reason = cl.reason } },
+        .err => |e| .{ .err = .{ .conn = conn, .code = e.code, .msg = e.msg } },
+    };
 }
 
 // ============================================================================
