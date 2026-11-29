@@ -129,6 +129,59 @@ pub const Request = struct {
     return makeRequest(alloc, url orelse "https://api.openai.com/v1/chat/completions", buf.toOwnedSlice(alloc) catch unreachable);
 }
 
+// Like request.openai, with prior conversation turns spliced verbatim between
+// the system prompt and the new user turn. `history` is a JSON array of
+// {role, content} objects; omit it (or pass "[]") for a single-turn request.
+//
+// Prior dictations belong here as completed assistant turns, NOT folded into
+// the system prompt: as finished turns they are already answered, so the only
+// open question left to the model is the new transcript. Merging them into the
+// prompt instead invites the model to rewrite text that is already on the page.
+~pub tor request.openai.ctx {
+    model: string,
+    prompt: string,
+    system: ?string,
+    history: ?string<*>,
+    max_tokens: ?i32,
+    url: ?string,
+    allocator: ?std.mem.Allocator
+} -> *Request<built!>
+
+~proc request.openai.ctx|zig {
+    const alloc = allocator orelse std.heap.page_allocator;
+    var buf = std.ArrayList(u8).initCapacity(alloc, 512) catch unreachable;
+    const w = buf.writer(alloc);
+
+    w.writeAll("{") catch unreachable;
+    w.print("\"model\":\"{s}\",", .{model}) catch unreachable;
+    w.print("\"max_tokens\":{d},", .{max_tokens orelse 1024}) catch unreachable;
+    w.writeAll("\"messages\":[") catch unreachable;
+    if (system) |sys| {
+        w.writeAll("{\"role\":\"system\",\"content\":\"") catch unreachable;
+        writeJsonEscaped(w, sys) catch unreachable;
+        w.writeAll("\"},") catch unreachable;
+    }
+    var have_history = false;
+    if (history) |h| {
+        const trimmed = std.mem.trim(u8, h, " \t\r\n");
+        // `history` is a JSON array of message objects. Splice its CONTENTS:
+        // writing the array itself would nest a list inside "messages".
+        if (trimmed.len > 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+            const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+            if (inner.len > 0) {
+                w.writeAll(inner) catch unreachable;
+                have_history = true;
+            }
+        }
+    }
+    if (have_history) w.writeAll(",") catch unreachable;
+    w.writeAll("{\"role\":\"user\",\"content\":\"") catch unreachable;
+    writeJsonEscaped(w, prompt) catch unreachable;
+    w.writeAll("\"}]}") catch unreachable;
+
+    return makeRequest(alloc, url orelse "https://api.openai.com/v1/chat/completions", buf.toOwnedSlice(alloc) catch unreachable);
+}
+
 // Discharge the request's `built!` obligation. Frees the JSON body and the
 // Request struct. Omit this call in a flow and the build fails (KORU030).
 ~pub tor free.request { req: *Request<!built> }
