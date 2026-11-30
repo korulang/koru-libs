@@ -107,3 +107,9 @@ koru/regressions:case(rails signing roundtrip) {
   "category": ["rails"],
   "tags": ["signing", "cookies", "csrf"]
 }
+
+koru/regressions:case(std parser smoke) {
+  "file": "regressions/tests/stdparser/input.k",
+  "category": ["stdlib", "parser"],
+  "tags": ["std-parser", "runtime-input", "smoke"]
+}

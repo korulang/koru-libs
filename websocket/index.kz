@@ -155,11 +155,12 @@ fn fillRbuf(conn: *Client, need: usize) Fill {
     return .ok;
 }
 
-fn setRxTimeout(conn: *Client, ms: ?u32) void {
+fn setRxTimeout(conn: *Client, ms: ?i64) void {
     var tv: c.timeval = .{ .tv_sec = 0, .tv_usec = 0 };
     if (ms) |m| {
-        tv.tv_sec = @intCast(m / 1000);
-        tv.tv_usec = @intCast(m % 1000 * 1000);
+        const mm = @max(m, 0);
+        tv.tv_sec = @intCast(mm / 1000);
+        tv.tv_usec = @intCast(mm % 1000 * 1000);
     }
     _ = c.setsockopt(conn.fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.timeval));
 }
@@ -393,7 +394,7 @@ fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
 // recv.timeout — same as recv but arms SO_RCVTIMEO for `ms` milliseconds;
 // a socket timeout surfaces as `| timeout` carrying the conn back so the
 // caller can run other work (heartbeats, timers) between dispatches.
-~[retain]pub tor client.recv.timeout { conn: *Client<!open>, ms: u32 }
+~[retain]pub tor client.recv.timeout { conn: *Client<!open>, ms: i64 }
 | message { conn: *Client<open!>, opcode: u8, payload: []u8 }
 | timeout *Client<open!>
 | close { conn: *Client<open!>, code: u16, reason: []u8 }
