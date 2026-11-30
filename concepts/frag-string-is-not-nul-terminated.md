@@ -47,11 +47,15 @@ Audit 2026-11-29 across koru-libs — same-day sweep, all `.ptr`-to-C sites:
 - **Not yet audited**: bcrypt, sse, docker, fly, vercel, mini, commander,
   kbd, svg, vaxis, raylib (`DrawText` ptrCasts look sentinel-shaped but
   unverified), ai, unikraft/*.
-- **Adjacent defect, same family, NOT yet fixed**: pq's `err string` arms
-  return `std.mem.span(PQerrorMessage(...))` — a conn-owned borrow that
-  dangles on the next operation (the class `connect` already dupes
-  against). Termination and lifetime are sibling contracts; the error
-  arms need the dupe-before-return treatment too.
+- **Adjacent defect, same family, FIXED same day**: pq's `err string` arms
+  returned `std.mem.span(PQerrorMessage(...))` — conn-owned borrows that
+  dangle on the next operation, and `get-result`'s `PQresultErrorMessage`
+  arm was a live use-after-free (span taken, then `PQclear(res)`, then
+  returned). All 11 arms now dupe-before-return; verified by compiling
+  `pq/tests/exec_query.k` against real libpq. Termination and lifetime are
+  sibling contracts — an audit for one should sweep for the other. Still
+  open: `result.error`/`conn.error` accessors return live borrows by
+  design (obligation-tracked), and the un-audited packages remain.
 
 Open question for the toolchain: whether the surface should grow an
 explicit `cstring`/`[*:0]const u8` spelling so C-boundary procs are
