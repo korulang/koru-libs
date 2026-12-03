@@ -113,3 +113,36 @@ koru/regressions:case(std parser smoke) {
   "category": ["stdlib", "parser"],
   "tags": ["std-parser", "runtime-input", "smoke"]
 }
+
+// ---- board side-by-side: koru/tests/regression marker-algebra cases ----
+// Scored by DirScore (marker files), not inline expectations.
+
+koru/regressions:case(board 010_002 simple event) {
+  "file": "../koru/tests/regression/000_CORE_LANGUAGE/010_BASIC_SYNTAX/010_002_simple_event/input.kz",
+  "category": ["board", "core-language"]
+}
+
+koru/regressions:case(board 010_005 const typed values) {
+  "file": "../koru/tests/regression/000_CORE_LANGUAGE/010_BASIC_SYNTAX/010_005_const_typed_values/input.k",
+  "category": ["board", "core-language"]
+}
+
+koru/regressions:case(board 010_020 eol comments) {
+  "file": "../koru/tests/regression/000_CORE_LANGUAGE/010_BASIC_SYNTAX/010_020_eol_comments/input.k",
+  "category": ["board", "core-language"]
+}
+
+koru/regressions:case(board 010_062 const array index) {
+  "file": "../koru/tests/regression/000_CORE_LANGUAGE/010_BASIC_SYNTAX/010_062_const_array_index/input.k",
+  "category": ["board", "core-language"]
+}
+
+koru/regressions:case(board 010_060 quoted branch) {
+  "file": "../koru/tests/regression/000_CORE_LANGUAGE/010_BASIC_SYNTAX/010_060_quoted_branch_with_space/input.kz",
+  "category": ["board", "core-language"]
+}
+
+koru/regressions:case(board 010_054 println removed) {
+  "file": "../koru/tests/regression/000_CORE_LANGUAGE/010_BASIC_SYNTAX/010_054_println_removed/input.kz",
+  "category": ["board", "core-language"]
+}
