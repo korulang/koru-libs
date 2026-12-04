@@ -603,6 +603,30 @@ const std = @import("std");
             // command substitution, which strips them all.
             return std.mem.eql(u8, std.mem.trimRight(u8, a, "\n"), std.mem.trimRight(u8, e, "\n"));
         }
+        // expected_patterns.txt — each non-empty non-comment line is a POSIX
+        // ERE that must match somewhere in the stage's raw output. The bash
+        // board literally runs `grep -qE`; we do the same against a written
+        // capture so semantics can't drift.
+        fn patternsMatch(g: std.mem.Allocator, td: []const u8, output: []const u8, patterns: anytype) ?[]const u8 {
+            if (patterns.items.len == 0) return null;
+            const tmp = std.fs.path.join(g, &.{ td, "native_actual.txt" }) catch return "oom";
+            std.fs.cwd().writeFile(.{ .sub_path = tmp, .data = output }) catch return "cannot write patterns capture";
+            var bad: usize = 0;
+            for (patterns.items) |p| {
+                const gr = std.process.Child.run(.{
+                    .allocator = g,
+                    .argv = &[_][]const u8{ "grep", "-Eq", "--", p, "native_actual.txt" },
+                    .cwd = td,
+                }) catch return "grep failed to spawn";
+                const ok = gr.term == .Exited and gr.term.Exited == 0;
+                g.free(gr.stdout);
+                g.free(gr.stderr);
+                if (!ok) bad += 1;
+            }
+            if (bad == 0) return null;
+            return std.fmt.allocPrint(g, "{d} expected_patterns.txt pattern(s) unmatched", .{bad}) catch "patterns unmatched";
+        }
+
         // ERROR_AT <line>[:<col>] — some diagnostic's `-->` location must point
         // there. Diagnostics look like `--> file.kz:LINE:COL`.
         fn errorAt(stderr_text: []const u8, spec: []const u8) bool {
@@ -636,7 +660,8 @@ const std = @import("std");
             if (exists(g, td, "BENCHMARK")) return unscored("state: BENCHMARK marker — measured, not gated");
             // ---- surfaces this slice does not score yet — unscored, never silent ----
             if (exists(g, td, "post.sh")) return unscored("post.sh custom validator not yet implemented");
-            if (exists(g, td, "expected_patterns.txt")) return unscored("expected_patterns.txt regex matching not yet implemented");
+            // expected_patterns.txt is scored below — ERE per line via grep -E,
+            // the same mechanism the bash board uses.
             if (exists(g, td, "expected.json") or exists(g, td, "PARSER_TEST")) return unscored("parser-test expected.json not yet implemented");
             if (exists(g, td, "EXPECT_TIMEOUT")) return unscored("EXPECT_TIMEOUT designed-hang needs the watchdog — not yet implemented");
             if (exists(g, td, "STDIN") or exists(g, td, "RUN_ARGS") or exists(g, td, "ARGS") or exists(g, td, "COMPILER_FLAGS"))
@@ -692,6 +717,19 @@ const std = @import("std");
                     }
                 }
             }
+            // expected_patterns.txt — ERE per non-comment line, all must match
+            // the stage's raw output (bash: grep -qE against the stage's file).
+            var patterns = std.ArrayListUnmanaged([]const u8){};
+            if (exists(g, td, "expected_patterns.txt")) {
+                var pit = std.mem.splitScalar(u8, slurp(g, td, "expected_patterns.txt"), '\n');
+                while (pit.next()) |pl| {
+                    var pt = pl;
+                    if (pt.len > 0 and pt[pt.len - 1] == '\r') pt = pt[0 .. pt.len - 1];
+                    if (pt.len == 0 or pt[0] == '#') continue;
+                    patterns.append(g, pt) catch {};
+                }
+            }
+
             const compile_marked = exists(g, td, "MUST_COMPILE") or exists(g, td, "MUST_COMPILE_KZ") or
                 exists(g, td, "MUST_COMPILE_ZIG") or exists(g, td, "MUST_COMPILE_CS") or exists(g, td, "MUST_COMPILE_JS");
             if (!want_fail and !compile_only and !trap and !compile_marked and !exists(g, td, "MUST_RUN") and
@@ -742,12 +780,16 @@ const std = @import("std");
                     if (!outputsEqual(g, compile.stderr, exp))
                         return failed("frontend error output != expected.txt");
                 }
+                if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
+                    return failed(msg);
                 return .{ .verdict = .passed, .msg = "" };
             }
 
             if (compile_only) {
                 if (!compiled_ok)
                     return failed(std.fmt.allocPrint(g, "compile_only but koruc failed\n{s}", .{cerr}) catch "compile_only failed");
+                if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
+                    return failed(msg);
                 return .{ .verdict = .passed, .msg = "" };
             }
 
@@ -786,6 +828,8 @@ const std = @import("std");
                 if (!outputsEqual(g, combined, exp))
                     return failed("program output != expected.txt");
             }
+            if (patternsMatch(g, td, combined, patterns)) |msg|
+                return failed(msg);
             for (asserts.items) |s| {
                 if (std.mem.indexOf(u8, combined, s) == null)
                     return failed(std.fmt.allocPrint(g, "missing EXPECT CONTAINS '{s}' in program output\n--- stdout ---\n{s}\n--- stderr ---\n{s}", .{ s, std.mem.trim(u8, ran.stdout, " \t\r\n"), std.mem.trim(u8, ran.stderr, " \t\r\n") }) catch "missing EXPECT assertion");
