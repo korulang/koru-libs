@@ -713,7 +713,8 @@ const std = @import("std");
                     } else if (std.mem.startsWith(u8, line, "ERROR_AT ")) {
                         error_ats.append(g, line["ERROR_AT ".len..]) catch {};
                     } else {
-                        return unscored(std.fmt.allocPrint(g, "unknown EXPECT op: '{s}'", .{line}) catch "unknown EXPECT op");
+                        // Bash ignores unrecognized EXPECT lines — they are not
+                        // assertions (check_expect_assertions only counts known ops).
                     }
                 }
             }
