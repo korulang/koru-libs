@@ -28,3 +28,15 @@ Verified 2026-12-05 against koru @ e95b62ccb: 010_BASIC_SYNTAX 24/25
 scored-identical, 220_FLOW_CHECKER 24/24, PARSER_TEST ast-json path,
 post.sh faithful exec — every divergence traced to a guessed gate the
 harness never had.
+
+Second lesson same day, from the 510_NEGATIVE_TESTS slice: pin files
+on a negative test are a PRIORITY CHAIN, not a conjunction.
+regression_lib.sh ~968-1108 tries expected.txt exact →
+expected_patterns → EXPECT asserts → expected_error.txt substring,
+first present wins and returns — so a stale secondary pin (legacy
+error text, an aspirational CONTAINS) never fires when the golden
+matches current reality. And when nothing pins the error, a
+error[KORU…] diagnostic FAILS unpinned while a host error passes
+bare. Also: run_regression.sh exports KORU_STDLIB/KORU_PATH
+globally — module resolution depends on env the scorer must carry,
+not just argv.

@@ -729,7 +729,7 @@ const std = @import("std");
         // Materializes actual.txt (run output) and `output` (the board's binary
         // name — koruc one-shot emits a.out) before invoking. Returns null on
         // pass, a failure message otherwise.
-        fn runPostSh(g: std.mem.Allocator, td: []const u8, bn: []const u8, koru_cwd: []const u8, actual: ?[]const u8) ?[]const u8 {
+        fn runPostSh(g: std.mem.Allocator, td: []const u8, bn: []const u8, koru_cwd: []const u8, actual: ?[]const u8, extra_env: []const []const u8) ?[]const u8 {
             if (actual) |a| {
                 const ap = std.fs.path.join(g, &.{ td, "actual.txt" }) catch return "oom";
                 std.fs.cwd().writeFile(.{ .sub_path = ap, .data = a }) catch return "cannot write actual.txt for post.sh";
@@ -742,9 +742,16 @@ const std = @import("std");
             const full_path = std.fmt.allocPrint(g, "{s}:{s}", .{ bin_dir, old_path }) catch old_path;
             const kin = std.fmt.allocPrint(g, "KORU_INPUT={s}", .{bn}) catch bn;
             const penv = std.fmt.allocPrint(g, "PATH={s}", .{full_path}) catch full_path;
+            var pargv = std.ArrayListUnmanaged([]const u8){};
+            pargv.append(g, "env") catch {};
+            pargv.append(g, kin) catch {};
+            pargv.append(g, penv) catch {};
+            for (extra_env) |e| pargv.append(g, e) catch {};
+            pargv.append(g, "bash") catch {};
+            pargv.append(g, "post.sh") catch {};
             const pr = std.process.Child.run(.{
                 .allocator = g,
-                .argv = &[_][]const u8{ "env", kin, penv, "bash", "post.sh" },
+                .argv = pargv.items,
                 .cwd = td,
                 .max_output_bytes = 64 * 1024 * 1024,
             }) catch return "post.sh failed to spawn";
@@ -884,11 +891,29 @@ const std = @import("std");
             // the input file (verified). Non-board dirs keep cwd=test-dir.
             var koru_cwd: []const u8 = td;
             var koru_entry: []const u8 = bn;
+            // run_regression.sh:27-28 exports KORU_STDLIB/KORU_PATH for every
+            // board test — module resolution (std/*, ~import) depends on them.
+            var spawn_env = std.ArrayListUnmanaged([]const u8){};
             if (std.mem.indexOf(u8, td, "/tests/regression/")) |idx| {
-                koru_cwd = td[0..idx];
+                // Absolutize: KORU_STDLIB/KORU_PATH are read relative to the
+                // child's cwd (= koru_cwd), so a relative koru_cwd would
+                // double-prefix. Bash exports $PWD-absolute values. Fail loud
+                // rather than silently scoring with broken module resolution.
+                koru_cwd = std.fs.cwd().realpathAlloc(g, td[0..idx]) catch
+                    return failed("cannot resolve absolute repo root for board env");
                 koru_entry = std.fmt.allocPrint(g, "{s}/{s}", .{ td[idx + 1 ..], bn }) catch bn;
+                const stdlib_env = std.fmt.allocPrint(g, "KORU_STDLIB={s}/koru_std", .{koru_cwd}) catch
+                    return failed("oom building KORU_STDLIB");
+                const path_env = std.fmt.allocPrint(g, "KORU_PATH={s}", .{koru_cwd}) catch
+                    return failed("oom building KORU_PATH");
+                spawn_env.append(g, stdlib_env) catch return failed("oom");
+                spawn_env.append(g, path_env) catch return failed("oom");
             }
             var kargv = std.ArrayListUnmanaged([]const u8){};
+            if (spawn_env.items.len > 0) {
+                kargv.append(g, "env") catch {};
+                for (spawn_env.items) |e| kargv.append(g, e) catch {};
+            }
             kargv.append(g, "koruc") catch {};
             kargv.append(g, koru_entry) catch {};
             if (exists(g, td, "COMPILER_FLAGS")) {
@@ -941,32 +966,46 @@ const std = @import("std");
                     return failed(std.fmt.allocPrint(g, "pinned FRONTEND_COMPILE_ERROR but failure happened at backend stage\n{s}", .{cerr}) catch "wrong failure stage");
                 if (!stage_frontend and !stage_any and !backend_reached)
                     return failed(std.fmt.allocPrint(g, "pinned backend failure but failure happened at frontend stage\n{s}", .{cerr}) catch "wrong failure stage");
-                if (exists(g, td, "expected_error.txt")) {
-                    const needle = std.mem.trim(u8, slurp(g, td, "expected_error.txt"), "\n\r");
-                    if (needle.len == 0 or std.mem.indexOf(u8, cerr, needle) == null)
-                        return failed(std.fmt.allocPrint(g, "stderr missing expected_error.txt pin '{s}'\n--- actual ---\n{s}", .{ needle, cerr }) catch "missing error pin");
-                }
-                for (asserts.items) |s| {
-                    if (std.mem.indexOf(u8, cerr, s) == null)
-                        return failed(std.fmt.allocPrint(g, "missing EXPECT CONTAINS '{s}' in compile stderr\n--- actual ---\n{s}", .{ s, cerr }) catch "missing EXPECT assertion");
-                }
-                for (not_asserts.items) |s| {
-                    if (std.mem.indexOf(u8, cerr, s) != null)
-                        return failed(std.fmt.allocPrint(g, "EXPECT NOT_CONTAINS '{s}' found in compile stderr\n--- actual ---\n{s}", .{ s, cerr }) catch "EXPECT NOT_CONTAINS violated");
-                }
-                for (error_ats.items) |spec| {
-                    if (!errorAt(cerr, spec))
-                        return failed(std.fmt.allocPrint(g, "ERROR_AT {s} — no diagnostic points there\n--- actual ---\n{s}", .{ spec, cerr }) catch "ERROR_AT not satisfied");
-                }
-                // expected.txt under a frontend negative pins the exact error output
-                if (stage_frontend and exists(g, td, "expected.txt")) {
+                // regression_lib.sh ~968-1108: first pin present wins, one check
+                // decides — expected.txt exact → expected_patterns → EXPECT
+                // asserts → expected_error.txt substring → unpinned policy
+                // (error[KORU…] must be pinned; host errors pass bare).
+                var pinned = false;
+                if (exists(g, td, "expected.txt")) {
+                    pinned = true;
                     const exp = slurp(g, td, "expected.txt");
                     if (!outputsEqual(g, compile.stderr, exp))
-                        return failed("frontend error output != expected.txt");
+                        return failed("error output != expected.txt");
+                } else if (patterns.items.len > 0) {
+                    pinned = true;
+                    if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
+                        return failed(msg);
+                } else if (asserts.items.len > 0 or not_asserts.items.len > 0 or error_ats.items.len > 0) {
+                    pinned = true;
+                    for (asserts.items) |s| {
+                        if (std.mem.indexOf(u8, cerr, s) == null)
+                            return failed(std.fmt.allocPrint(g, "missing EXPECT CONTAINS '{s}' in compile stderr\n--- actual ---\n{s}", .{ s, cerr }) catch "missing EXPECT assertion");
+                    }
+                    for (not_asserts.items) |s| {
+                        if (std.mem.indexOf(u8, cerr, s) != null)
+                            return failed(std.fmt.allocPrint(g, "EXPECT NOT_CONTAINS '{s}' found in compile stderr\n--- actual ---\n{s}", .{ s, cerr }) catch "EXPECT NOT_CONTAINS violated");
+                    }
+                    for (error_ats.items) |spec| {
+                        if (!errorAt(cerr, spec))
+                            return failed(std.fmt.allocPrint(g, "ERROR_AT {s} — no diagnostic points there\n--- actual ---\n{s}", .{ spec, cerr }) catch "ERROR_AT not satisfied");
+                    }
+                } else if (exists(g, td, "expected_error.txt")) {
+                    pinned = true;
+                    // bash: tr -d '\n\r' then grep -qF — all newlines stripped.
+                    const raw = slurp(g, td, "expected_error.txt");
+                    var needle = std.ArrayListUnmanaged(u8){};
+                    for (raw) |ch| if (ch != '\n' and ch != '\r') needle.append(g, ch) catch {};
+                    if (needle.items.len > 0 and std.mem.indexOf(u8, cerr, needle.items) == null)
+                        return failed(std.fmt.allocPrint(g, "stderr missing expected_error.txt pin '{s}'\n--- actual ---\n{s}", .{ needle.items, cerr }) catch "missing error pin");
                 }
-                if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
-                    return failed(msg);
-                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null)) |msg| return failed(msg);
+                if (!pinned and std.mem.indexOf(u8, cerr, "error[KORU") != null)
+                    return failed(std.fmt.allocPrint(g, "Koru diagnostic not pinned — a bare stage marker does not say WHICH error\n--- actual ---\n{s}", .{cerr}) catch "Koru diagnostic not pinned");
+                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null, spawn_env.items)) |msg| return failed(msg);
                 return .{ .verdict = .passed, .msg = "" };
             }
 
@@ -975,7 +1014,7 @@ const std = @import("std");
                     return failed(std.fmt.allocPrint(g, "compile_only but koruc failed\n{s}", .{cerr}) catch "compile_only failed");
                 if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
                     return failed(msg);
-                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null)) |msg| return failed(msg);
+                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null, spawn_env.items)) |msg| return failed(msg);
                 return .{ .verdict = .passed, .msg = "" };
             }
 
@@ -983,8 +1022,13 @@ const std = @import("std");
             if (!compiled_ok)
                 return failed(std.fmt.allocPrint(g, "compile error:\n{s}", .{cerr}) catch "compile error");
 
-            // Program argv: ./a.out + ARGS file (one arg per line, bash parity).
+            // Program argv: env-prefix (board exports) + ./a.out + ARGS file
+            // (one arg per line, bash parity — the harness's env is global).
             var pargv = std.ArrayListUnmanaged([]const u8){};
+            if (spawn_env.items.len > 0) {
+                pargv.append(g, "env") catch {};
+                for (spawn_env.items) |e| pargv.append(g, e) catch {};
+            }
             pargv.append(g, "./a.out") catch {};
             if (exists(g, td, "ARGS")) {
                 const ac = slurp(g, td, "ARGS");
@@ -1048,7 +1092,7 @@ const std = @import("std");
                 if (std.mem.indexOf(u8, combined, s) != null)
                     return failed(std.fmt.allocPrint(g, "EXPECT NOT_CONTAINS '{s}' found in program output", .{s}) catch "EXPECT NOT_CONTAINS violated");
             }
-            if (has_post) if (runPostSh(g, td, bn, koru_cwd, combined)) |msg| return failed(msg);
+            if (has_post) if (runPostSh(g, td, bn, koru_cwd, combined, spawn_env.items)) |msg| return failed(msg);
             return .{ .verdict = .passed, .msg = "" };
         }
     };
