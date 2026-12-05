@@ -1,0 +1,30 @@
+---
+type: belief
+id: frag-board-markers-are-ruled-by-the-harness-not-their-names
+provenance: v3-board shadow-runner parity work — three marker-semantics corrections in one census leg (2026-12-05)
+ts: 2026-12-05
+---
+
+# A board marker's semantics live in regression_lib.sh's check sites, not in its name (belief)
+
+Reading a marker file's name and guessing its gate is how the v3
+shadow runner drifted: `BACKEND_RUNTIME_ERROR`/`BACKEND_EXEC_ERROR`
+look like stage gates and are never `grep`'d anywhere in the harness —
+they are documentary negatives, and the pins (expected_patterns /
+CONTAINS / expected_error.txt) do the matching. `LANGUAGES` looks like
+a scoring gate and is only a cross-target capability record:
+`KORU_CROSS_TARGETS` defaults off, so js/cs entries gate equivalence
+checks that never run, while the zig path scores regardless. EXPECT
+lines with unrecognized ops are silently ignored, not errors.
+`EXPECT_TIMEOUT` inverts the verdict shape — the timeout firing IS the
+pass. `SKIP`/`BENCHMARK` are honored at category granularity, not just
+test granularity.
+
+The rule for any reimplementation: grep the harness for where each
+marker is actually read, and port THAT site. The marker algebra is the
+spec, but the spec is the harness's control flow — names alone lie.
+
+Verified 2026-12-05 against koru @ e95b62ccb: 010_BASIC_SYNTAX 24/25
+scored-identical, 220_FLOW_CHECKER 24/24, PARSER_TEST ast-json path,
+post.sh faithful exec — every divergence traced to a guessed gate the
+harness never had.

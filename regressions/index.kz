@@ -553,6 +553,15 @@ const std = @import("std");
     // algebra (MUST_RUN / MUST_ERROR / EXPECT / expected.txt / …) is scored by
     // DirScore below — the board's own spelling, read natively. Inline //~ and
     // AST markers remain the library-suite spelling; a dir never mixes them.
+    // Every marker spelling string-matched below is RULED by the bash
+    // board's own harness (koru/scripts/regression_lib.sh) — this scorer
+    // ports them, it does not invent them: MUST_*/EXPECT*/expected.* /
+    // expected_patterns.txt (~line 229-280), state markers TODO/SKIP/
+    // BROKEN/BENCHMARK at test AND category level (~647-727), PARSER_TEST
+    // + expected.json via --ast-json (~898-930), post.sh contract
+    // (~1494/1819/1936), COMPILER_FLAGS/ARGS/STDIN feeds (~891/1660),
+    // .kjs node pipeline (~424-430), LANGUAGES as cross-target record
+    // only (KORU_CROSS_TARGETS=off ~151).
     const DirScore = struct {
         const Verdict = enum { passed, failed, unscored };
         const Result = struct { verdict: Verdict, msg: []const u8 };
@@ -750,12 +759,29 @@ const std = @import("std");
             return std.fmt.allocPrint(g, "post.sh validation failed (exit {d})\n--- post.log tail ---\n{s}", .{ code, plog[tail_start..] }) catch "post.sh validation failed";
         }
 
+        fn stateReason(g: std.mem.Allocator, td: []const u8, name: []const u8) []const u8 {
+            const c = slurp(g, td, name);
+            const nl = std.mem.indexOfScalar(u8, c, '\n') orelse c.len;
+            return std.mem.trim(u8, c[0..nl], " \t\r");
+        }
         fn go(g: std.mem.Allocator, td: []const u8, bn: []const u8) Result {
             // ---- state markers: off the denominator, loudly ----
-            if (exists(g, td, "TODO")) return unscored("state: TODO marker — parked, off the board");
-            if (exists(g, td, "SKIP")) return unscored("state: SKIP marker — intentionally skipped");
-            if (exists(g, td, "BROKEN")) return unscored("state: BROKEN marker — the test itself is wrong");
-            if (exists(g, td, "BENCHMARK")) return unscored("state: BENCHMARK marker — measured, not gated");
+            if (exists(g, td, "TODO")) return unscored(std.fmt.allocPrint(g, "state: TODO — {s}", .{stateReason(g, td, "TODO")}) catch "state: TODO");
+            if (exists(g, td, "SKIP")) return unscored(std.fmt.allocPrint(g, "state: SKIP — {s}", .{stateReason(g, td, "SKIP")}) catch "state: SKIP");
+            if (exists(g, td, "BROKEN")) return unscored(std.fmt.allocPrint(g, "state: BROKEN — {s}", .{stateReason(g, td, "BROKEN")}) catch "state: BROKEN");
+            if (exists(g, td, "BENCHMARK")) return unscored(std.fmt.allocPrint(g, "state: BENCHMARK — {s}", .{stateReason(g, td, "BENCHMARK")}) catch "state: BENCHMARK");
+            // Category-level state: regression_lib.sh ~605-637,699+ honors
+            // SKIP/BENCHMARK on ancestor dirs too — walk up to (not incl.)
+            // tests/regression.
+            if (std.mem.indexOf(u8, td, "/tests/regression/") != null) {
+                var anc = std.fs.path.dirname(td) orelse td;
+                while (std.mem.indexOf(u8, anc, "/tests/regression/") != null) {
+                    if (exists(g, anc, "SKIP")) return unscored(std.fmt.allocPrint(g, "state: category SKIP — {s}", .{stateReason(g, anc, "SKIP")}) catch "state: category SKIP");
+                    if (exists(g, anc, "BENCHMARK")) return unscored(std.fmt.allocPrint(g, "state: category BENCHMARK — {s}", .{stateReason(g, anc, "BENCHMARK")}) catch "state: category BENCHMARK");
+                    const parent = std.fs.path.dirname(anc) orelse break;
+                    anc = parent;
+                }
+            }
             // ---- surfaces this slice does not score yet — unscored, never silent ----
             // post.sh runs as a faithful `bash post.sh` in the test dir (the
             // board's own validator). Scripts reading stage-split stderr files
@@ -774,12 +800,11 @@ const std = @import("std");
             if (post_needs_split) return unscored("post.sh reads stage-split stderr artifacts fused koruc doesn't write");
             // expected_patterns.txt is scored below — ERE per line via grep -E,
             // the same mechanism the bash board uses.
-            if (exists(g, td, "expected.json") or exists(g, td, "PARSER_TEST")) return unscored("parser-test expected.json not yet implemented");
-            if (exists(g, td, "LANGUAGES")) {
-                const langs = slurp(g, td, "LANGUAGES");
-                if (std.mem.indexOf(u8, langs, "zig") == null)
-                    return unscored("LANGUAGES declares no zig target — cross-target parity not yet implemented");
-            }
+            // .kjs inputs run bash's node pipeline (regression_lib.sh ~424-430)
+            // — not the zig drive. LANGUAGES itself only gates js/cs equivalence
+            // checks (KORU_CROSS_TARGETS=off by default, ~line 151); the zig
+            // path scores regardless of declared targets.
+            if (std.mem.endsWith(u8, bn, ".kjs")) return unscored("js input — node pipeline not implemented");
 
             // ---- kind + stage from markers ----
             var want_fail = exists(g, td, "MUST_ERROR");
@@ -848,6 +873,7 @@ const std = @import("std");
                 exists(g, td, "MUST_COMPILE_ZIG") or exists(g, td, "MUST_COMPILE_CS") or exists(g, td, "MUST_COMPILE_JS");
             if (!want_fail and !compile_only and !trap and !compile_marked and !exists(g, td, "MUST_RUN") and
                 !exists(g, td, "expected.txt") and !exists(g, td, "expected_error.txt") and
+                !exists(g, td, "PARSER_TEST") and
                 patterns.items.len == 0 and asserts.items.len == 0)
                 return unscored("no expectation markers — nothing declares what this test asserts");
 
@@ -868,6 +894,31 @@ const std = @import("std");
             if (exists(g, td, "COMPILER_FLAGS")) {
                 var fit = std.mem.tokenizeAny(u8, slurp(g, td, "COMPILER_FLAGS"), " \t\r\n");
                 while (fit.next()) |f| kargv.append(g, f) catch {};
+            }
+            // PARSER_TEST: AST validation only — regression_lib.sh ~898:
+            // `koruc --ast-json > actual.json`, nonzero exit allowed (lenient
+            // parse tests), diff -q vs expected.json. Before full compilation.
+            if (exists(g, td, "PARSER_TEST")) {
+                if (!exists(g, td, "expected.json")) return failed("PARSER_TEST requires expected.json");
+                var aargv = kargv;
+                aargv.append(g, "--ast-json") catch {};
+                const ast = std.process.Child.run(.{
+                    .allocator = g,
+                    .argv = aargv.items,
+                    .cwd = koru_cwd,
+                    .max_output_bytes = 64 * 1024 * 1024,
+                }) catch return failed("koruc --ast-json failed to spawn");
+                defer g.free(ast.stdout);
+                defer g.free(ast.stderr);
+                const ajp = std.fs.path.join(g, &.{ td, "actual.json" }) catch return failed("oom");
+                std.fs.cwd().writeFile(.{ .sub_path = ajp, .data = ast.stdout }) catch return failed("cannot write actual.json");
+                const aeg = std.fs.path.join(g, &.{ td, "ast.err" }) catch "ast.err";
+                std.fs.cwd().writeFile(.{ .sub_path = aeg, .data = ast.stderr }) catch {};
+                if (ast.stdout.len == 0) return failed("ast-gen-empty — koruc produced no AST JSON");
+                const exp_json = slurp(g, td, "expected.json");
+                if (!std.mem.eql(u8, ast.stdout, exp_json))
+                    return failed("AST mismatch — actual.json != expected.json");
+                return .{ .verdict = .passed, .msg = "" };
             }
             const compile = std.process.Child.run(.{
                 .allocator = g,
