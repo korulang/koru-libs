@@ -759,7 +759,11 @@ const std = @import("std");
                         want_fail = true;
                     } else if (std.mem.eql(u8, line, "BACKEND_RUNTIME_ERROR") or
                                std.mem.eql(u8, line, "BACKEND_EXEC_ERROR")) {
-                        return unscored("BACKEND_RUNTIME_ERROR/BACKEND_EXEC_ERROR need run-fail scoring — not yet implemented");
+                        // Negative-test declaration — bash never greps these as
+                        // stage gates, but they only appear on tests that must
+                        // fail; the pins (patterns/CONTAINS/expected_error.txt)
+                        // do the matching, same as MUST_ERROR.
+                        want_fail = true;
                     } else if (std.mem.eql(u8, line, "COMPILE_ONLY")) {
                         compile_only = true;
                     } else if (std.mem.eql(u8, line, "EXPECT_TRAP") or std.mem.eql(u8, line, "SUCCESS") or
@@ -795,7 +799,8 @@ const std = @import("std");
             const compile_marked = exists(g, td, "MUST_COMPILE") or exists(g, td, "MUST_COMPILE_KZ") or
                 exists(g, td, "MUST_COMPILE_ZIG") or exists(g, td, "MUST_COMPILE_CS") or exists(g, td, "MUST_COMPILE_JS");
             if (!want_fail and !compile_only and !trap and !compile_marked and !exists(g, td, "MUST_RUN") and
-                !exists(g, td, "expected.txt") and asserts.items.len == 0)
+                !exists(g, td, "expected.txt") and !exists(g, td, "expected_error.txt") and
+                patterns.items.len == 0 and asserts.items.len == 0)
                 return unscored("no expectation markers — nothing declares what this test asserts");
 
             // ---- drive koruc ----
