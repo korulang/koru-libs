@@ -715,6 +715,40 @@ const std = @import("std");
             if (t_se) |t| t.join();
             return .{ .exited_zero = exited_zero, .timed_out = timed_out, .stdout = so.items, .stderr = se.items, .spawn_err = null };
         }
+        // The board's post.sh contract: `KORU_INPUT=<input> PATH=<koru-bin>:$PATH
+        // bash post.sh` in the test dir, output to post.log, exit 0 = pass.
+        // Materializes actual.txt (run output) and `output` (the board's binary
+        // name — koruc one-shot emits a.out) before invoking. Returns null on
+        // pass, a failure message otherwise.
+        fn runPostSh(g: std.mem.Allocator, td: []const u8, bn: []const u8, koru_cwd: []const u8, actual: ?[]const u8) ?[]const u8 {
+            if (actual) |a| {
+                const ap = std.fs.path.join(g, &.{ td, "actual.txt" }) catch return "oom";
+                std.fs.cwd().writeFile(.{ .sub_path = ap, .data = a }) catch return "cannot write actual.txt for post.sh";
+            }
+            if (exists(g, td, "a.out")) {
+                _ = std.process.Child.run(.{ .allocator = g, .argv = &[_][]const u8{ "cp", "a.out", "output" }, .cwd = td }) catch {};
+            }
+            const bin_dir = std.fs.path.join(g, &.{ koru_cwd, "zig-out", "bin" }) catch koru_cwd;
+            const old_path = std.posix.getenv("PATH") orelse "";
+            const full_path = std.fmt.allocPrint(g, "{s}:{s}", .{ bin_dir, old_path }) catch old_path;
+            const kin = std.fmt.allocPrint(g, "KORU_INPUT={s}", .{bn}) catch bn;
+            const penv = std.fmt.allocPrint(g, "PATH={s}", .{full_path}) catch full_path;
+            const pr = std.process.Child.run(.{
+                .allocator = g,
+                .argv = &[_][]const u8{ "env", kin, penv, "bash", "post.sh" },
+                .cwd = td,
+                .max_output_bytes = 64 * 1024 * 1024,
+            }) catch return "post.sh failed to spawn";
+            defer g.free(pr.stdout);
+            defer g.free(pr.stderr);
+            const plog = std.fmt.allocPrint(g, "{s}{s}", .{ pr.stdout, pr.stderr }) catch "";
+            const lp = std.fs.path.join(g, &.{ td, "post.log" }) catch "post.log";
+            std.fs.cwd().writeFile(.{ .sub_path = lp, .data = plog }) catch {};
+            const code: i64 = if (pr.term == .Exited) @intCast(pr.term.Exited) else -1;
+            if (code == 0) return null;
+            const tail_start = if (plog.len > 2000) plog.len - 2000 else 0;
+            return std.fmt.allocPrint(g, "post.sh validation failed (exit {d})\n--- post.log tail ---\n{s}", .{ code, plog[tail_start..] }) catch "post.sh validation failed";
+        }
 
         fn go(g: std.mem.Allocator, td: []const u8, bn: []const u8) Result {
             // ---- state markers: off the denominator, loudly ----
@@ -723,7 +757,21 @@ const std = @import("std");
             if (exists(g, td, "BROKEN")) return unscored("state: BROKEN marker — the test itself is wrong");
             if (exists(g, td, "BENCHMARK")) return unscored("state: BENCHMARK marker — measured, not gated");
             // ---- surfaces this slice does not score yet — unscored, never silent ----
-            if (exists(g, td, "post.sh")) return unscored("post.sh custom validator not yet implemented");
+            // post.sh runs as a faithful `bash post.sh` in the test dir (the
+            // board's own validator). Scripts reading stage-split stderr files
+            // (backend.err/backend.out/compile_kz.err/ast.err) can't be honored —
+            // fused koruc doesn't write them — so those stay unscored.
+            const has_post = exists(g, td, "post.sh");
+            var post_needs_split = false;
+            if (has_post) {
+                const psrc = slurp(g, td, "post.sh");
+                if (std.mem.indexOf(u8, psrc, "backend.err") != null or
+                    std.mem.indexOf(u8, psrc, "backend.out") != null or
+                    std.mem.indexOf(u8, psrc, "compile_kz.err") != null or
+                    std.mem.indexOf(u8, psrc, "ast.err") != null)
+                    post_needs_split = true;
+            }
+            if (post_needs_split) return unscored("post.sh reads stage-split stderr artifacts fused koruc doesn't write");
             // expected_patterns.txt is scored below — ERE per line via grep -E,
             // the same mechanism the bash board uses.
             if (exists(g, td, "expected.json") or exists(g, td, "PARSER_TEST")) return unscored("parser-test expected.json not yet implemented");
@@ -867,6 +915,7 @@ const std = @import("std");
                 }
                 if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
                     return failed(msg);
+                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null)) |msg| return failed(msg);
                 return .{ .verdict = .passed, .msg = "" };
             }
 
@@ -875,6 +924,7 @@ const std = @import("std");
                     return failed(std.fmt.allocPrint(g, "compile_only but koruc failed\n{s}", .{cerr}) catch "compile_only failed");
                 if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
                     return failed(msg);
+                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null)) |msg| return failed(msg);
                 return .{ .verdict = .passed, .msg = "" };
             }
 
@@ -947,6 +997,7 @@ const std = @import("std");
                 if (std.mem.indexOf(u8, combined, s) != null)
                     return failed(std.fmt.allocPrint(g, "EXPECT NOT_CONTAINS '{s}' found in program output", .{s}) catch "EXPECT NOT_CONTAINS violated");
             }
+            if (has_post) if (runPostSh(g, td, bn, koru_cwd, combined)) |msg| return failed(msg);
             return .{ .verdict = .passed, .msg = "" };
         }
     };
