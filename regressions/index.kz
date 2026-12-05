@@ -652,6 +652,70 @@ const std = @import("std");
             return false;
         }
 
+        const TimedRun = struct {
+            exited_zero: bool,
+            timed_out: bool,
+            stdout: []const u8,
+            stderr: []const u8,
+            spawn_err: ?[]const u8,
+        };
+        const PipeReader = struct { file: std.fs.File, list: *std.ArrayListUnmanaged(u8), g: std.mem.Allocator };
+        fn pipeReader(a: PipeReader) void {
+            var buf: [16384]u8 = undefined;
+            while (true) {
+                const n = std.posix.read(a.file.handle, &buf) catch break;
+                if (n == 0) break;
+                a.list.appendSlice(a.g, buf[0..n]) catch break;
+            }
+        }
+        // The board's run phase is `timeout T prog args <STDIN >out 2>&1`.
+        // Child.run can't feed stdin or enforce a deadline, so this spawns
+        // directly: pipes drained on threads (no 64KB deadlock), stdin written
+        // before the waitpid poll, SIGKILL + reap on timeout.
+        fn runTimed(g: std.mem.Allocator, argv: []const []const u8, cwd: []const u8, stdin_data: ?[]const u8, timeout_ms: i64) TimedRun {
+            var child = std.process.Child.init(argv, g);
+            child.cwd = cwd;
+            child.stdin_behavior = if (stdin_data != null) .Pipe else .Ignore;
+            child.stdout_behavior = .Pipe;
+            child.stderr_behavior = .Pipe;
+            child.spawn() catch return .{ .exited_zero = false, .timed_out = false, .stdout = "", .stderr = "", .spawn_err = "spawn failed" };
+            var so: std.ArrayListUnmanaged(u8) = .{};
+            var se: std.ArrayListUnmanaged(u8) = .{};
+            const t_so = std.Thread.spawn(.{}, pipeReader, .{PipeReader{ .file = child.stdout.?, .list = &so, .g = g }}) catch null;
+            const t_se = std.Thread.spawn(.{}, pipeReader, .{PipeReader{ .file = child.stderr.?, .list = &se, .g = g }}) catch null;
+            if (child.stdin) |sf| {
+                if (stdin_data) |sd| {
+                    var off: usize = 0;
+                    while (off < sd.len) {
+                        const n = std.posix.write(sf.handle, sd[off..]) catch break;
+                        if (n == 0) break;
+                        off += n;
+                    }
+                }
+                sf.close();
+            }
+            var timed_out = false;
+            var exited_zero = false;
+            const deadline = std.time.milliTimestamp() + timeout_ms;
+            while (true) {
+                const r = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                if (r.pid != 0) {
+                    exited_zero = (r.status & 0x7f) == 0 and ((r.status >> 8) & 0xff) == 0;
+                    break;
+                }
+                if (std.time.milliTimestamp() >= deadline) {
+                    timed_out = true;
+                    _ = std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                    _ = std.posix.waitpid(child.id, 0);
+                    break;
+                }
+                std.Thread.sleep(5 * std.time.ns_per_ms);
+            }
+            if (t_so) |t| t.join();
+            if (t_se) |t| t.join();
+            return .{ .exited_zero = exited_zero, .timed_out = timed_out, .stdout = so.items, .stderr = se.items, .spawn_err = null };
+        }
+
         fn go(g: std.mem.Allocator, td: []const u8, bn: []const u8) Result {
             // ---- state markers: off the denominator, loudly ----
             if (exists(g, td, "TODO")) return unscored("state: TODO marker — parked, off the board");
@@ -663,9 +727,6 @@ const std = @import("std");
             // expected_patterns.txt is scored below — ERE per line via grep -E,
             // the same mechanism the bash board uses.
             if (exists(g, td, "expected.json") or exists(g, td, "PARSER_TEST")) return unscored("parser-test expected.json not yet implemented");
-            if (exists(g, td, "EXPECT_TIMEOUT")) return unscored("EXPECT_TIMEOUT designed-hang needs the watchdog — not yet implemented");
-            if (exists(g, td, "STDIN") or exists(g, td, "RUN_ARGS") or exists(g, td, "ARGS") or exists(g, td, "COMPILER_FLAGS"))
-                return unscored("run fixtures (STDIN/RUN_ARGS/ARGS/COMPILER_FLAGS) not yet implemented");
             if (exists(g, td, "LANGUAGES")) {
                 const langs = slurp(g, td, "LANGUAGES");
                 if (std.mem.indexOf(u8, langs, "zig") == null)
@@ -738,10 +799,28 @@ const std = @import("std");
                 return unscored("no expectation markers — nothing declares what this test asserts");
 
             // ---- drive koruc ----
+            // Board tests pin diagnostics repo-root-relative (`tests/regression/…`).
+            // koruc spells the entry path verbatim, so drive it from the repo
+            // root with a repo-relative entry — artifacts still land next to
+            // the input file (verified). Non-board dirs keep cwd=test-dir.
+            var koru_cwd: []const u8 = td;
+            var koru_entry: []const u8 = bn;
+            if (std.mem.indexOf(u8, td, "/tests/regression/")) |idx| {
+                koru_cwd = td[0..idx];
+                koru_entry = std.fmt.allocPrint(g, "{s}/{s}", .{ td[idx + 1 ..], bn }) catch bn;
+            }
+            var kargv = std.ArrayListUnmanaged([]const u8){};
+            kargv.append(g, "koruc") catch {};
+            kargv.append(g, koru_entry) catch {};
+            if (exists(g, td, "COMPILER_FLAGS")) {
+                var fit = std.mem.tokenizeAny(u8, slurp(g, td, "COMPILER_FLAGS"), " \t\r\n");
+                while (fit.next()) |f| kargv.append(g, f) catch {};
+            }
             const compile = std.process.Child.run(.{
                 .allocator = g,
-                .argv = &[_][]const u8{ "koruc", bn },
-                .cwd = td,
+                .argv = kargv.items,
+                .cwd = koru_cwd,
+                .max_output_bytes = 64 * 1024 * 1024,
             }) catch return failed("koruc failed to spawn");
             defer g.free(compile.stdout);
             defer g.free(compile.stderr);
@@ -794,36 +873,60 @@ const std = @import("std");
                 return .{ .verdict = .passed, .msg = "" };
             }
 
-            // ---- run kinds: trap or plain run ----
+            // ---- run kinds: watchdog / trap / plain run ----
             if (!compiled_ok)
                 return failed(std.fmt.allocPrint(g, "compile error:\n{s}", .{cerr}) catch "compile error");
 
-            const ran = std.process.Child.run(.{
-                .allocator = g,
-                .argv = &[_][]const u8{"./a.out"},
-                .cwd = td,
-            }) catch return failed("built binary failed to spawn");
-            defer g.free(ran.stdout);
-            defer g.free(ran.stderr);
-            const exited_zero = ran.term == .Exited and ran.term.Exited == 0;
+            // Program argv: ./a.out + ARGS file (one arg per line, bash parity).
+            var pargv = std.ArrayListUnmanaged([]const u8){};
+            pargv.append(g, "./a.out") catch {};
+            if (exists(g, td, "ARGS")) {
+                const ac = slurp(g, td, "ARGS");
+                if (ac.len > 0) {
+                    var ait = std.mem.splitScalar(u8, ac, '\n');
+                    while (ait.next()) |al| {
+                        var arg = al;
+                        if (arg.len > 0 and arg[arg.len - 1] == '\r') arg = arg[0 .. arg.len - 1];
+                        pargv.append(g, arg) catch {};
+                    }
+                    // A trailing newline yields a phantom final "" — bash's
+                    // read-loop never produces it.
+                    if (ac[ac.len - 1] == '\n' and pargv.items.len > 1)
+                        pargv.items = pargv.items[0 .. pargv.items.len - 1];
+                }
+            }
+            const stdin_data: ?[]const u8 = if (exists(g, td, "STDIN")) slurp(g, td, "STDIN") else null;
+            const expect_timeout = exists(g, td, "EXPECT_TIMEOUT");
+            var timeout_s: i64 = if (expect_timeout) 5 else 30;
+            const env_name = if (expect_timeout) "SELFTEST_TIMEOUT" else "REGRESSION_TEST_TIMEOUT";
+            if (std.posix.getenv(env_name)) |ev| timeout_s = std.fmt.parseInt(i64, ev, 10) catch timeout_s;
+            const ran = runTimed(g, pargv.items, td, stdin_data, timeout_s * 1000);
+            if (ran.spawn_err != null) return failed("built binary failed to spawn");
 
-            if (trap) {
-                if (exited_zero) return failed("EXPECT_TRAP but the program exited 0");
-                if (hasLeak(ran.stderr)) return failed("trap fired but memory leaked — the leak gate overrides the verdict");
+            // The board's actual.txt is `> actual.txt 2>&1` — stdout+stderr
+            // combined is the golden/assertion/leak target, not stdout alone.
+            const combined = std.fmt.allocPrint(g, "{s}{s}", .{ ran.stdout, ran.stderr }) catch ran.stdout;
+
+            if (expect_timeout) {
+                if (!ran.timed_out)
+                    return failed("EXPECT_TIMEOUT but the binary finished — the timeout net would not catch a hang");
                 return .{ .verdict = .passed, .msg = "" };
             }
-
-            if (!exited_zero) {
+            if (ran.timed_out)
+                return failed(std.fmt.allocPrint(g, "runtime: timed out after {d}s", .{timeout_s}) catch "runtime: timed out");
+            if (trap) {
+                if (ran.exited_zero) return failed("EXPECT_TRAP but the program exited 0");
+                if (hasLeak(combined)) return failed("trap fired but memory leaked — the leak gate overrides the verdict");
+                return .{ .verdict = .passed, .msg = "" };
+            }
+            if (!ran.exited_zero) {
                 const rdiag = std.mem.trim(u8, ran.stderr, " \t\r\n");
                 if (rdiag.len == 0) return failed("runtime: nonzero exit (no stderr)");
                 return failed(std.fmt.allocPrint(g, "runtime: nonzero exit\n{s}", .{rdiag}) catch "runtime: nonzero exit");
             }
-            if (hasLeak(ran.stderr))
-                return failed(std.fmt.allocPrint(g, "exit 0 but memory leaked\n{s}", .{std.mem.trim(u8, ran.stderr, " \t\r\n")}) catch "memory leaked");
+            if (hasLeak(combined))
+                return failed(std.fmt.allocPrint(g, "exit 0 but memory leaked\n{s}", .{std.mem.trim(u8, combined, " \t\r\n")}) catch "memory leaked");
 
-            // The board's actual.txt is `> actual.txt 2>&1` — stdout+stderr
-            // combined is the golden/assertion target, not stdout alone.
-            const combined = std.fmt.allocPrint(g, "{s}{s}", .{ ran.stdout, ran.stderr }) catch ran.stdout;
             if (exists(g, td, "expected.txt")) {
                 const exp = slurp(g, td, "expected.txt");
                 if (!outputsEqual(g, combined, exp))
