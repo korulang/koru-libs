@@ -816,6 +816,7 @@ const std = @import("std");
             // ---- kind + stage from markers ----
             var want_fail = exists(g, td, "MUST_ERROR");
             var stage_frontend = false;
+            var stage_backend_compile = false;
             var stage_any = false;
             var compile_only = exists(g, td, "COMPILE_ONLY");
             const trap = exists(g, td, "EXPECT_TRAP");
@@ -837,6 +838,7 @@ const std = @import("std");
                         stage_any = true;
                     } else if (std.mem.eql(u8, line, "BACKEND_COMPILE_ERROR")) {
                         want_fail = true;
+                        stage_backend_compile = true;
                     } else if (std.mem.eql(u8, line, "BACKEND_RUNTIME_ERROR") or
                                std.mem.eql(u8, line, "BACKEND_EXEC_ERROR")) {
                         // Negative-test declaration — bash never greps these as
@@ -960,8 +962,15 @@ const std = @import("std");
 
             if (hasLeak(compile.stderr)) return failed("memory leak during compile — the leak gate overrides the verdict");
 
-            if (want_fail) {
-                if (compiled_ok) return failed("compiled, but a compile failure was expected");
+            // want_fail gates the COMPILE path only. Stage ops are documentary
+            // (bash never greps BACKEND_RUNTIME/EXEC as gates): a negative that
+            // compiles cleanly falls through to the run phase, which grades the
+            // program's own exit — 510_081 passes vacuously under bash exactly
+            // this way. Explicit compile-stage markers still demand compile
+            // failure (bash's expected-error-missing).
+            if (want_fail and (stage_frontend or stage_backend_compile) and compiled_ok)
+                return failed("expected a compile error but koruc succeeded");
+            if (want_fail and !compiled_ok) {
                 if (stage_frontend and backend_reached)
                     return failed(std.fmt.allocPrint(g, "pinned FRONTEND_COMPILE_ERROR but failure happened at backend stage\n{s}", .{cerr}) catch "wrong failure stage");
                 if (!stage_frontend and !stage_any and !backend_reached)

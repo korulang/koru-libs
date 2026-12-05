@@ -40,3 +40,13 @@ error[KORU…] diagnostic FAILS unpinned while a host error passes
 bare. Also: run_regression.sh exports KORU_STDLIB/KORU_PATH
 globally — module resolution depends on env the scorer must carry,
 not just argv.
+
+Third lesson, same slice: the stage ops are documentary ALL the way
+down. want_fail gating compile-only was still wrong — a negative
+that compiles clean is graded by its RUN (exit code + output pins),
+not failed for compiling. 510_081 passes vacuously under bash:
+every stage succeeded, actual.txt empty, expected_error.txt only
+consulted on stage failure. Explicit compile-stage markers
+(FRONTEND/BACKEND_COMPILE_ERROR) are the only ops that demand
+compile failure; program death is crash-N unless EXPECT_TRAP, and
+bash grades no run-failure output at all.
