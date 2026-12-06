@@ -69,3 +69,11 @@ the test dir that later breaks post.sh's `[ -d "$TD" ]` probe —
 pollution that outlives the run. Also PROF_ENV: post.sh tests get
 KORU_PROFILE_PATH=<test_dir>/koru_profile.snapshot.json on the run,
 with a /tmp/koru_profile.json copy fallback after.
+
+Sixth lesson, at cutover: census the unscored set by ENTRY
+SELECTION, not file presence. "~270 .kjs inputs need a node
+pipeline" was a miscount — test_entry only ever picks input.kz or
+input.k, every input.kjs coexists with a zig entry, and the files
+are JS-equivalence companions inert under KORU_CROSS_TARGETS=off.
+The unscored class was empty; the real remainder was ~8 stage-split
+post.sh scripts and one unknown EXPECT op.
