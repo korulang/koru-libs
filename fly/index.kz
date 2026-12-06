@@ -229,14 +229,21 @@ fn emitObjectBody(
 }
 
 fn emitConfigToml(file: std.fs.File, alloc: std.mem.Allocator, cfg: FlyConfig) bool {
+    // TOML emission is a short-lived tree walk: parse and format inside one
+    // arena, then release the whole shape instead of leaking every JSON node
+    // and path fragment into the deploy command's GPA.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
     // The Source block carries the inner text — "region": ... with no
     // enclosing braces. Wrap it so it parses as one JSON object.
     const inner = std.mem.trim(u8, cfg.json_src, " \t\r\n");
     const json_text = if (inner.len > 0 and inner[0] != '{')
-        std.fmt.allocPrint(alloc, "{{{s}}}", .{inner}) catch return false
+        std.fmt.allocPrint(a, "{{{s}}}", .{inner}) catch return false
     else
         inner;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch {
+    const parsed = std.json.parseFromSlice(std.json.Value, a, json_text, .{}) catch {
         std.debug.print("  \x1b[31m✗\x1b[0m fly:config body is not valid JSON\n", .{});
         return false;
     };
@@ -314,7 +321,7 @@ fn emitConfigToml(file: std.fs.File, alloc: std.mem.Allocator, cfg: FlyConfig) b
             file.writeAll("\n[") catch {};
             file.writeAll(key) catch {};
             file.writeAll("]\n") catch {};
-            emitObjectBody(file, alloc, key, v.object);
+            emitObjectBody(file, a, key, v.object);
         } else if (v == .array) {
             var all_objects = v.array.items.len > 0;
             for (v.array.items) |e| {
@@ -325,7 +332,7 @@ fn emitConfigToml(file: std.fs.File, alloc: std.mem.Allocator, cfg: FlyConfig) b
                 file.writeAll("\n[[") catch {};
                 writeTomlKey(file, key);
                 file.writeAll("]]\n") catch {};
-                emitObjectBody(file, alloc, key, e.object);
+                emitObjectBody(file, a, key, e.object);
             }
         }
     }
@@ -430,49 +437,54 @@ fn emitConfigToml(file: std.fs.File, alloc: std.mem.Allocator, cfg: FlyConfig) b
         cfg.toml_path = toml_path;
     }
 
-    if (std.mem.eql(u8, subcommand, "config") or std.mem.eql(u8, subcommand, "toml")) return;
+    // Config-only runs still reach the ownership sweep at the bottom. An
+    // early return here used to skip it and leak every fly-<app>.toml path.
+    const deploy_requested = !std.mem.eql(u8, subcommand, "config") and
+        !std.mem.eql(u8, subcommand, "toml");
 
-    // Deploy ships the artifact the tree produced — a.out must already exist.
-    // Building is `koruc <file>.k`'s job; the command replaces normal
-    // compilation, so it cannot recursively build itself.
-    std.fs.cwd().access("a.out", .{}) catch {
-        std.debug.print("  \x1b[31m✗\x1b[0m a.out not found — build first: koruc <file>.k\n", .{});
-        return;
-    };
-
-    for (configs.items) |cfg| {
-        if (cfg.toml_path.len == 0) continue;
-
-        var argv_buf = std.ArrayListUnmanaged([]const u8){};
-        defer argv_buf.deinit(allocator);
-        argv_buf.append(allocator, "fly") catch continue;
-        argv_buf.append(allocator, "deploy") catch continue;
-        argv_buf.append(allocator, "--config") catch continue;
-        argv_buf.append(allocator, cfg.toml_path) catch continue;
-        argv_buf.append(allocator, "--remote-only") catch continue;
-        for (passthrough.items) |a| argv_buf.append(allocator, a) catch {};
-
-        std.debug.print("  deploying {s}...\n", .{cfg.app});
-        const result = runChild(allocator, argv_buf.items) catch |err| {
-            std.debug.print("  \x1b[31m✗\x1b[0m fly deploy failed to start: {}\n", .{err});
-            continue;
-        };
-        defer allocator.free(result.stdout);
-        defer allocator.free(result.stderr);
-
-        if (result.stdout.len > 0) std.debug.print("{s}", .{result.stdout});
-        if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
-        const deploy_ok = std.meta.activeTag(result.term) == .Exited and
-            result.term.Exited == 0;
-        if (deploy_ok) {
-            std.debug.print("  \x1b[32m✓\x1b[0m deployed {s}\n", .{cfg.app});
-            // The emitted toml is a per-deploy artifact — the koru/fly:config
-            // declaration is the source of truth. On failure it stays on
-            // disk: it is the exact config flyctl rejected.
-            std.fs.cwd().deleteFile(cfg.toml_path) catch {};
+    if (deploy_requested) {
+        // Deploy ships the artifact the tree produced — a.out must already exist.
+        // Building is `koruc <file>.k`'s job; the command replaces normal
+        // compilation, so it cannot recursively build itself.
+        const artifact_ready = if (std.fs.cwd().access("a.out", .{})) |_| true else |_| false;
+        if (!artifact_ready) {
+            std.debug.print("  \x1b[31m✗\x1b[0m a.out not found — build first: koruc <file>.k\n", .{});
         } else {
-            std.debug.print("  \x1b[31m✗\x1b[0m fly deploy failed\n", .{});
-            std.debug.print("  (kept {s} for inspection)\n", .{cfg.toml_path});
+            for (configs.items) |cfg| {
+                if (cfg.toml_path.len == 0) continue;
+
+                var argv_buf = std.ArrayListUnmanaged([]const u8){};
+                defer argv_buf.deinit(allocator);
+                argv_buf.append(allocator, "fly") catch continue;
+                argv_buf.append(allocator, "deploy") catch continue;
+                argv_buf.append(allocator, "--config") catch continue;
+                argv_buf.append(allocator, cfg.toml_path) catch continue;
+                argv_buf.append(allocator, "--remote-only") catch continue;
+                for (passthrough.items) |a| argv_buf.append(allocator, a) catch {};
+
+                std.debug.print("  deploying {s}...\n", .{cfg.app});
+                const result = runChild(allocator, argv_buf.items) catch |err| {
+                    std.debug.print("  \x1b[31m✗\x1b[0m fly deploy failed to start: {}\n", .{err});
+                    continue;
+                };
+                defer allocator.free(result.stdout);
+                defer allocator.free(result.stderr);
+
+                if (result.stdout.len > 0) std.debug.print("{s}", .{result.stdout});
+                if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
+                const deploy_ok = std.meta.activeTag(result.term) == .Exited and
+                    result.term.Exited == 0;
+                if (deploy_ok) {
+                    std.debug.print("  \x1b[32m✓\x1b[0m deployed {s}\n", .{cfg.app});
+                    // The emitted toml is a per-deploy artifact — the koru/fly:config
+                    // declaration is the source of truth. On failure it stays on
+                    // disk: it is the exact config flyctl rejected.
+                    std.fs.cwd().deleteFile(cfg.toml_path) catch {};
+                } else {
+                    std.debug.print("  \x1b[31m✗\x1b[0m fly deploy failed\n", .{});
+                    std.debug.print("  (kept {s} for inspection)\n", .{cfg.toml_path});
+                }
+            }
         }
     }
 
