@@ -1031,13 +1031,20 @@ const std = @import("std");
             if (!compiled_ok)
                 return failed(std.fmt.allocPrint(g, "compile error:\n{s}", .{cerr}) catch "compile error");
 
-            // Program argv: env-prefix (board exports) + ./a.out + ARGS file
-            // (one arg per line, bash parity — the harness's env is global).
+            // Program argv: env-prefix (board exports) + sh -c 'exec "$@" 2>&1'
+            // + ./a.out + ARGS file. The 2>&1 wrap is load-bearing: bash's
+            // `> actual.txt 2>&1` interleaves streams temporally on one fd;
+            // concatenating captured pipes would reorder mixed-stream output
+            // (020_064 writes "5" to stderr, "51/201" to stdout).
             var pargv = std.ArrayListUnmanaged([]const u8){};
             if (spawn_env.items.len > 0) {
                 pargv.append(g, "env") catch {};
                 for (spawn_env.items) |e| pargv.append(g, e) catch {};
             }
+            pargv.append(g, "sh") catch {};
+            pargv.append(g, "-c") catch {};
+            pargv.append(g, "exec \"$@\" 2>&1") catch {};
+            pargv.append(g, "sh") catch {};
             pargv.append(g, "./a.out") catch {};
             if (exists(g, td, "ARGS")) {
                 const ac = slurp(g, td, "ARGS");

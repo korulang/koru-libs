@@ -50,3 +50,11 @@ consulted on stage failure. Explicit compile-stage markers
 (FRONTEND/BACKEND_COMPILE_ERROR) are the only ops that demand
 compile failure; program death is crash-N unless EXPECT_TRAP, and
 bash grades no run-failure output at all.
+
+Fourth lesson, from 020_EVENTS_FLOWS: output capture is a
+stream-interleaving contract, not two buffers. `> actual.txt 2>&1`
+puts both streams on one fd in temporal order; capturing stdout and
+stderr in separate pipes and concatenating reorders mixed-stream
+output (020_064 writes "5" to stderr, "51/201" to stdout — golden is
+"5\n51\n201", concat gives "51\n201\n5"). The run must exec under
+`sh -c 'exec "$@" 2>&1'` so ordering is the kernel's, not mine.
