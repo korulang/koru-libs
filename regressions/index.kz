@@ -795,6 +795,23 @@ const std = @import("std");
             // (backend.err/backend.out/compile_kz.err/ast.err) can't be honored —
             // fused koruc doesn't write them — so those stay unscored.
             const has_post = exists(g, td, "post.sh");
+            const td_abs = std.fs.cwd().realpathAlloc(g, td) catch
+                return failed("cannot resolve test dir for run phase — relative fallback would score the wrong cwd");
+            // bash ~1674 PROF_ENV: post.sh tests get a per-run profiler trace
+            // path. Bash also rm's stale traces and cp's /tmp/koru_profile.json
+            // into place (~1673/1684) — a shim for binaries built before the
+            // env read existed; every binary scored here is koruc-built fresh
+            // and honors KORU_PROFILE_PATH, so the shim is dead surface.
+            const profile_dst: ?[]const u8 = if (has_post)
+                std.fmt.allocPrint(g, "{s}/koru_profile.snapshot.json", .{td_abs}) catch
+                    return failed("oom building profile path")
+            else
+                null;
+            const profile_env: ?[]const u8 = if (profile_dst) |pd|
+                std.fmt.allocPrint(g, "KORU_PROFILE_PATH={s}", .{pd}) catch
+                    return failed("oom building profile env")
+            else
+                null;
             var post_needs_split = false;
             if (has_post) {
                 const psrc = slurp(g, td, "post.sh");
@@ -1037,15 +1054,20 @@ const std = @import("std");
             // concatenating captured pipes would reorder mixed-stream output
             // (020_064 writes "5" to stderr, "51/201" to stdout).
             var pargv = std.ArrayListUnmanaged([]const u8){};
-            if (spawn_env.items.len > 0) {
+            if (spawn_env.items.len > 0 or profile_env != null) {
                 pargv.append(g, "env") catch {};
                 for (spawn_env.items) |e| pargv.append(g, e) catch {};
+                if (profile_env) |pe| pargv.append(g, pe) catch {};
             }
             pargv.append(g, "sh") catch {};
             pargv.append(g, "-c") catch {};
             pargv.append(g, "exec \"$@\" 2>&1") catch {};
             pargv.append(g, "sh") catch {};
-            pargv.append(g, "./a.out") catch {};
+            // cwd is the repo root (bash runs "$test_dir/output" from $PWD),
+            // so the program path must be absolute.
+            const prog_path = std.fmt.allocPrint(g, "{s}/a.out", .{td_abs}) catch
+                return failed("oom building program path");
+            pargv.append(g, prog_path) catch {};
             if (exists(g, td, "ARGS")) {
                 const ac = slurp(g, td, "ARGS");
                 if (ac.len > 0) {
@@ -1066,7 +1088,9 @@ const std = @import("std");
             var timeout_s: i64 = if (expect_timeout) 5 else 30;
             const env_name = if (expect_timeout) "SELFTEST_TIMEOUT" else "REGRESSION_TEST_TIMEOUT";
             if (std.posix.getenv(env_name)) |ev| timeout_s = std.fmt.parseInt(i64, ev, 10) catch timeout_s;
-            const ran = runTimed(g, pargv.items, td, stdin_data, timeout_s * 1000);
+            // cwd = repo root for board dirs (koru_cwd), test dir otherwise —
+            // bash invokes "$test_dir/output" from $PWD with no cd.
+            const ran = runTimed(g, pargv.items, koru_cwd, stdin_data, timeout_s * 1000);
             if (ran.spawn_err != null) return failed("built binary failed to spawn");
 
             // The board's actual.txt is `> actual.txt 2>&1` — stdout+stderr

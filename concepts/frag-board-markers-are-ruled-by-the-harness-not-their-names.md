@@ -58,3 +58,14 @@ stderr in separate pipes and concatenating reorders mixed-stream
 output (020_064 writes "5" to stderr, "51/201" to stdout — golden is
 "5\n51\n201", concat gives "51\n201\n5"). The run must exec under
 `sh -c 'exec "$@" 2>&1'` so ordering is the kernel's, not mine.
+
+Fifth lesson, from 440_RESOURCE_BRIDGE: the run phase's CWD is part
+of the contract. Bash invokes `"$test_dir/output"` from $PWD — repo
+root — with no cd; programs resolve repo-relative paths
+("tests/regression/...") against it. Running from the test dir
+silently breaks every path-shaped program, and worse, programs that
+mkdir the repo-relative path create a NESTED tests/ skeleton inside
+the test dir that later breaks post.sh's `[ -d "$TD" ]` probe —
+pollution that outlives the run. Also PROF_ENV: post.sh tests get
+KORU_PROFILE_PATH=<test_dir>/koru_profile.snapshot.json on the run,
+with a /tmp/koru_profile.json copy fallback after.
