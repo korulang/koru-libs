@@ -69,3 +69,16 @@ games/asteroids-net/*.log
 games/*/tests/actual.txt
 games/*/tests/compile.log
 games/*/tests/diff.txt
+
+# Game binaries across all games/* (sources tracked; asteroids-net already listed)
+games/*/*.bin
+
+# Unikraft console test build outputs
+unikraft/console/tests/.unikraft/
+unikraft/console/tests/libkoruapp.a
+unikraft/console/tests/Makefile.uk
+unikraft/console/tests/Kraftfile
+unikraft/console/tests/.config.*
+
+# Test scratch output
+pg/tests/*.out

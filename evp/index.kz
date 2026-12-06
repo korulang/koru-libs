@@ -36,6 +36,7 @@
 const std = @import("std");
 pub const c = @cImport({
     @cInclude("openssl/evp.h");
+    @cInclude("openssl/hmac.h");
 });
 
 // An in-flight digest computation. `ctx` is the OpenSSL EVP context that owns
@@ -161,4 +162,23 @@ fn hexEncode(bytes: []const u8) []const u8 {
         @panic("openssl: EVP_Digest failed");
     }
     return hexEncode(out[0..outlen]);
+}
+
+// hmac.sign — one-shot HMAC-SHA256 over "<ts>.<body>", formatted as the
+// Stripe-style signature header value `t=<ts>,v1=<hex>`. The key is the
+// UTF-8 bytes of the secret string — the convention receivers verify with.
+// Formatting lives here (not in Koru) so callers never stringify an int.
+~pub tor hmac.sign { secret: string, ts: i64, body: string } -> string
+
+~proc hmac.sign|zig {
+    const alloc = std.heap.page_allocator;
+    const msg = std.fmt.allocPrint(alloc, "{d}.{s}", .{ ts, body }) catch
+        @panic("openssl: OOM building HMAC input");
+    var digest: [c.EVP_MAX_MD_SIZE]u8 = undefined;
+    var outlen: c_uint = 0;
+    _ = c.HMAC(c.EVP_sha256(), secret.ptr, @intCast(secret.len), msg.ptr, msg.len, &digest, &outlen) orelse
+        @panic("openssl: HMAC failed");
+    const hex = hexEncode(digest[0..@intCast(outlen)]);
+    return std.fmt.allocPrint(alloc, "t={d},v1={s}", .{ ts, hex }) catch
+        @panic("openssl: OOM formatting signature");
 }

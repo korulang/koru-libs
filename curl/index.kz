@@ -83,8 +83,17 @@ fn curlError(code: c.CURLcode, allocator: std.mem.Allocator) Error {
     }
     errdefer _ = c.curl_easy_cleanup(handle);
 
+    // CURLOPT_URL is a C string — `string` lowers to []const u8 with no
+    // sentinel guarantee (a get.string subslice points mid-document), so
+    // dupeZ before handing the pointer over. Same rule the multi path
+    // already follows at multi.add.
+    const url_z = alloc.dupeZ(u8, url) catch {
+        return .{ .err = .{ .code = -1, .msg = "allocation failed" } };
+    };
+    defer alloc.free(url_z);
+
     // Set URL
-    _ = c.curl_easy_setopt(handle, c.CURLOPT_URL, url.ptr);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_URL, url_z.ptr);
     _ = c.curl_easy_setopt(handle, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 1));
 
     // Response buffer with allocator context
@@ -141,8 +150,15 @@ fn curlError(code: c.CURLcode, allocator: std.mem.Allocator) Error {
     }
     errdefer _ = c.curl_easy_cleanup(handle);
 
+    // CURLOPT_URL is a C string — dupeZ (see get). POSTFIELDS is safe
+    // bare: CURLOPT_POSTFIELDSIZE pins the byte count, no terminator needed.
+    const url_z = alloc.dupeZ(u8, url) catch {
+        return .{ .err = .{ .code = -1, .msg = "allocation failed" } };
+    };
+    defer alloc.free(url_z);
+
     // Set URL and POST
-    _ = c.curl_easy_setopt(handle, c.CURLOPT_URL, url.ptr);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_URL, url_z.ptr);
     _ = c.curl_easy_setopt(handle, c.CURLOPT_POST, @as(c_long, 1));
     _ = c.curl_easy_setopt(handle, c.CURLOPT_POSTFIELDS, body.ptr);
     _ = c.curl_easy_setopt(handle, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(body.len)));
@@ -193,8 +209,8 @@ pub const Header = struct {
 };
 
 ~pub tor post.with-headers {
-    url: string,
-    body: string,
+    url: string<*@scoped>,
+    body: string<*@scoped>,
     headers: []const Header,
     timeout_ms: ?i32,
     allocator: ?std.mem.Allocator
@@ -211,8 +227,15 @@ pub const Header = struct {
     }
     errdefer _ = c.curl_easy_cleanup(handle);
 
+    // CURLOPT_URL is a C string — dupeZ (see get). POSTFIELDS is safe
+    // bare: CURLOPT_POSTFIELDSIZE pins the byte count, no terminator needed.
+    const url_z = alloc.dupeZ(u8, url) catch {
+        return .{ .err = .{ .code = -1, .msg = "allocation failed" } };
+    };
+    defer alloc.free(url_z);
+
     // Set URL and POST
-    _ = c.curl_easy_setopt(handle, c.CURLOPT_URL, url.ptr);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_URL, url_z.ptr);
     _ = c.curl_easy_setopt(handle, c.CURLOPT_POST, @as(c_long, 1));
     _ = c.curl_easy_setopt(handle, c.CURLOPT_POSTFIELDS, body.ptr);
     _ = c.curl_easy_setopt(handle, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(body.len)));
@@ -282,6 +305,17 @@ pub const Header = struct {
 // indistinguishable from koru side: an SSE-fed error body yields zero deltas
 // and reads identically to an empty reply (measured 2026-10-19: OpenRouter
 // 400 "reasoning is mandatory" produced ten 0-byte "empty" strikes).
+// body.text — copy the response body into an owned string that outlives
+// `close`. The raw `body` field is a borrow into curl's buffer; handing it
+// to JSON parsers after close would be use-after-free. Same copy-out rule
+// as yyjson's as.string.
+~pub tor body.text { resp: *Response<open> } -> string
+
+~proc body.text|zig {
+    const alloc = std.heap.page_allocator;
+    return alloc.dupe(u8, resp.body) catch @panic("curl: OOM copying body");
+}
+
 ~pub tor status { resp: *Response<open> } -> i32
 
 ~proc status|zig {

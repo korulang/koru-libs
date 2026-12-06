@@ -1,0 +1,573 @@
+// @korulang/websocket — WebSocket client over TLS (wss://).
+// ==========================================================================
+//
+// Client-side RFC 6455: HTTP Upgrade handshake, masked client frames,
+// server-frame parsing with continuation reassembly, auto-pong on ping,
+// clean close. Born for the Beji dispatcher Phase 2 (Discord gateway +
+// Nostr relays) — the WS client is the shared primitive both need.
+//
+// v0 scope — honest limits:
+//   • wss:// ONLY. ws:// (plain TCP) needs a TCP client lib that does not
+//     exist yet; `connect` always wraps openssl's verified TLS path.
+//   • No permessage-deflate extension. Discord gateway transport
+//     compression is zlib-stream at the APPLICATION layer (a `compress`
+//     query param), not a WS extension — it belongs to the consumer.
+//   • Sec-WebSocket-Accept is NOT validated (status 101 is checked only).
+//     A MITM that can already break TLS verification is out of scope; the
+//     accept hash adds nothing once the channel is authenticated.
+//   • `message` payload is a BORROW into the conn's message buffer — parse
+//     or copy it before the next `recv` (same convention as sse's feed
+//     data). It is NOT freed by discharge; it dies on the next recv.
+//
+// USAGE:
+//   ~koru/websocket:client.connect(host: "gateway.discord.gg", port: 443,
+//       path: "/?v=10&encoding=json"): c
+//   … ~koru/websocket:client.send.text(c, text: "{}") …
+//   ~koru/websocket:client.recv(c)
+//     | message m |> … m.opcode / m.payload …
+//     | close cl |> …
+//     | err e |> …
+//   ~koru/websocket:client.close(c)
+
+~import std/build
+~import std/deps
+
+// System dependency: OpenSSL (same contract as the openssl package).
+~std/deps:requires.system {
+    "name": "openssl",
+    "check": "pkg-config --modversion openssl",
+    "brew": "openssl@3",
+    "apt": "libssl-dev",
+    "dnf": "openssl-devel",
+    "pacman": "openssl",
+    "apk": "openssl-dev"
+}
+
+~std/build:requires {
+    const res = target.result;
+    if (res.os.tag == .macos) {
+        if (res.cpu.arch == .aarch64) {
+            exe.addIncludePath(.{ .cwd_relative = "/opt/homebrew/opt/openssl@3/include" });
+            exe.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/opt/openssl@3/lib" });
+        } else {
+            exe.addIncludePath(.{ .cwd_relative = "/usr/local/opt/openssl@3/include" });
+            exe.addLibraryPath(.{ .cwd_relative = "/usr/local/opt/openssl@3/lib" });
+        }
+        exe.linkSystemLibrary("ssl");
+        exe.linkSystemLibrary("crypto");
+        exe.linkLibC();
+    } else if (res.os.tag == .linux and res.abi != .musl) {
+        exe.linkSystemLibrary("ssl");
+        exe.linkSystemLibrary("crypto");
+        exe.linkLibC();
+    }
+}
+
+const std = @import("std");
+pub const c = @cImport({
+    @cInclude("openssl/ssl.h");
+    @cInclude("openssl/err.h");
+    @cInclude("sys/socket.h");
+    @cInclude("sys/time.h");
+});
+
+// ============================================================================
+// Types
+// ============================================================================
+
+pub const Error = struct {
+    code: c_ulong,
+    msg: []const u8,
+};
+
+fn drainErr(alloc: std.mem.Allocator, fallback: []const u8) Error {
+    const code = c.ERR_get_error();
+    if (code == 0) {
+        return .{ .code = 0, .msg = alloc.dupe(u8, fallback) catch fallback };
+    }
+    var buf: [256]u8 = undefined;
+    c.ERR_error_string_n(code, &buf, buf.len);
+    const span = std.mem.sliceTo(&buf, 0);
+    const duped = alloc.dupe(u8, span) catch fallback;
+    while (c.ERR_get_error() != 0) {}
+    return .{ .code = code, .msg = duped };
+}
+
+// One conn owns the SSL object, its ctx, the socket fd, and both frame
+// buffers. `close` frees all of it — same single-free-chain rule as openssl.
+pub const Client = struct {
+    ssl: ?*c.SSL,
+    ctx: ?*c.SSL_CTX,
+    owns_ctx: bool,
+    fd: c_int,
+    allocator: std.mem.Allocator,
+    // rbuf: unconsumed inbound bytes (partial frames live here between reads).
+    // fbuf: fragmented-message accumulator.
+    rbuf: std.ArrayList(u8),
+    fbuf: std.ArrayList(u8),
+    frag_op: u8, // 0 = no fragmented message in flight, else 1|2
+    mask: u32,   // xorshift32 state for client frame masking keys
+    closed: bool,
+};
+
+// ============================================================================
+// Zig helpers (byte mechanics — the honest place for them)
+// ============================================================================
+
+fn nextMask(state: *u32) u32 {
+    var x = state.*;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state.* = x;
+    return x;
+}
+
+fn sslWriteAll(conn: *Client, data: anytype) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = c.SSL_write(conn.ssl.?, data.ptr + off, @intCast(data.len - off));
+        if (rc <= 0) return error.WriteFailed;
+        off += @intCast(rc);
+    }
+}
+
+const Fill = enum { ok, eof, wouldblock, err };
+
+// Ensure rbuf holds at least `need` bytes total.
+fn fillRbuf(conn: *Client, need: usize) Fill {
+    const alloc = conn.allocator;
+    while (conn.rbuf.items.len < need) {
+        const want = @max(need - conn.rbuf.items.len, 4096);
+        const old = conn.rbuf.items.len;
+        conn.rbuf.ensureTotalCapacity(alloc, old + want) catch return .err;
+        const n = c.SSL_read(conn.ssl.?, conn.rbuf.items.ptr + old, @intCast(want));
+        if (n > 0) {
+            conn.rbuf.items.len = old + @as(usize, @intCast(n));
+            continue;
+        }
+        return switch (c.SSL_get_error(conn.ssl.?, n)) {
+            c.SSL_ERROR_ZERO_RETURN => .eof,
+            c.SSL_ERROR_WANT_READ, c.SSL_ERROR_WANT_WRITE => .wouldblock,
+            else => .err,
+        };
+    }
+    return .ok;
+}
+
+fn setRxTimeout(conn: *Client, ms: ?i64) void {
+    var tv: c.timeval = .{ .tv_sec = 0, .tv_usec = 0 };
+    if (ms) |m| {
+        const mm = @max(m, 0);
+        tv.tv_sec = @intCast(mm / 1000);
+        tv.tv_usec = @intCast(mm % 1000 * 1000);
+    }
+    _ = c.setsockopt(conn.fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.timeval));
+}
+
+fn consumeRbuf(conn: *Client, n: usize) void {
+    const items = conn.rbuf.items;
+    std.mem.copyForwards(u8, items[0 .. items.len - n], items[n..]);
+    conn.rbuf.items.len -= n;
+}
+
+fn b64encode24(src: *const [16]u8, out: *[24]u8) void {
+    const tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i + 3 <= src.len) : (i += 3) {
+        const v = (@as(u32, src[i]) << 16) | (@as(u32, src[i + 1]) << 8) | src[i + 2];
+        out[o] = tbl[(v >> 18) & 63];
+        out[o + 1] = tbl[(v >> 12) & 63];
+        out[o + 2] = tbl[(v >> 6) & 63];
+        out[o + 3] = tbl[v & 63];
+        o += 4;
+    }
+    const rem = src.len - i;
+    if (rem == 1) {
+        const v = @as(u32, src[i]) << 16;
+        out[o] = tbl[(v >> 18) & 63];
+        out[o + 1] = tbl[(v >> 12) & 63];
+        out[o + 2] = '=';
+        out[o + 3] = '=';
+        o += 4;
+    } else if (rem == 2) {
+        const v = (@as(u32, src[i]) << 16) | (@as(u32, src[i + 1]) << 8);
+        out[o] = tbl[(v >> 18) & 63];
+        out[o + 1] = tbl[(v >> 12) & 63];
+        out[o + 2] = tbl[(v >> 6) & 63];
+        out[o + 3] = '=';
+        o += 4;
+    }
+}
+
+// Build + write one masked client frame. FIN always set (we never fragment
+// outbound in v0 — Discord/Nostr messages fit one frame).
+fn sendFrame(conn: *Client, opcode: u8, payload: anytype) !void {
+    const alloc = conn.allocator;
+    var hdr: [14]u8 = undefined;
+    hdr[0] = 0x80 | opcode;
+    const mkey = nextMask(&conn.mask);
+    const kb: [4]u8 = @bitCast(mkey);
+    const len = payload.len;
+    var hlen: usize = 2;
+    if (len < 126) {
+        hdr[1] = 0x80 | @as(u8, @intCast(len));
+    } else if (len <= 0xffff) {
+        hdr[1] = 0x80 | 126;
+        std.mem.writeInt(u16, hdr[2..4], @as(u16, @intCast(len)), .big);
+        hlen = 4;
+    } else {
+        hdr[1] = 0x80 | 127;
+        std.mem.writeInt(u64, hdr[2..10], @as(u64, @intCast(len)), .big);
+        hlen = 10;
+    }
+    @memcpy(hdr[hlen .. hlen + 4], &kb);
+    hlen += 4;
+    try sslWriteAll(conn, hdr[0..hlen]);
+    if (len == 0) return;
+    const masked = alloc.alloc(u8, len) catch return error.OutOfMemory;
+    defer alloc.free(masked);
+    for (payload, 0..) |b, i| masked[i] = b ^ kb[i & 3];
+    try sslWriteAll(conn, masked);
+}
+
+// ============================================================================
+// connect — TCP + verified TLS + HTTP Upgrade. The only constructor.
+// ============================================================================
+
+~[retain]pub tor client.connect { host: string, port: u16, path: string, allocator: ?std.mem.Allocator }
+| ok *Client<open!>
+| err Error
+
+~proc client.connect|zig {
+    const alloc = allocator orelse std.heap.page_allocator;
+
+    const host_z = alloc.dupeZ(u8, host) catch {
+        return .{ .err = .{ .code = 0, .msg = "out of memory duplicating host" } };
+    };
+    defer alloc.free(host_z);
+
+    const stream = std.net.tcpConnectToHost(alloc, host, port) catch {
+        return .{ .err = .{ .code = 0, .msg = "TCP connection failed" } };
+    };
+    const fd: c_int = @intCast(stream.handle);
+    errdefer std.posix.close(stream.handle);
+
+    const ctx = c.SSL_CTX_new(c.TLS_client_method());
+    if (ctx == null) {
+        return .{ .err = drainErr(alloc, "SSL_CTX_new failed") };
+    }
+    errdefer c.SSL_CTX_free(ctx);
+
+    c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
+    if (c.SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        return .{ .err = drainErr(alloc, "could not load system CA trust store") };
+    }
+    _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_2_VERSION);
+
+    const ssl = c.SSL_new(ctx);
+    if (ssl == null) {
+        return .{ .err = drainErr(alloc, "SSL_new failed") };
+    }
+    errdefer c.SSL_free(ssl);
+
+    _ = c.SSL_set_fd(ssl, fd);
+    _ = c.SSL_set_tlsext_host_name(ssl, host_z.ptr);
+    if (c.SSL_set1_host(ssl, host_z.ptr) != 1) {
+        return .{ .err = drainErr(alloc, "SSL_set1_host failed") };
+    }
+    if (c.SSL_connect(ssl) != 1) {
+        const vr = c.SSL_get_verify_result(ssl);
+        if (vr != c.X509_V_OK) {
+            const reason = c.X509_verify_cert_error_string(vr);
+            return .{ .err = .{
+                .code = @intCast(vr),
+                .msg = alloc.dupe(u8, std.mem.span(reason)) catch "certificate verification failed",
+            } };
+        }
+        return .{ .err = drainErr(alloc, "TLS handshake failed") };
+    }
+    const vr = c.SSL_get_verify_result(ssl);
+    if (vr != c.X509_V_OK) {
+        const reason = c.X509_verify_cert_error_string(vr);
+        return .{ .err = .{
+            .code = @intCast(vr),
+            .msg = alloc.dupe(u8, std.mem.span(reason)) catch "certificate verification failed",
+        } };
+    }
+
+    const conn = alloc.create(Client) catch {
+        return .{ .err = .{ .code = 0, .msg = "out of memory allocating connection" } };
+    };
+    conn.* = .{
+        .ssl = ssl,
+        .ctx = ctx,
+        .owns_ctx = true,
+        .fd = fd,
+        .allocator = alloc,
+        .rbuf = .{},
+        .fbuf = .{},
+        .frag_op = 0,
+        .mask = 0x9E3779B9 ^ @as(u32, @intCast(fd)),
+        .closed = false,
+    };
+    errdefer {
+        conn.rbuf.deinit(alloc);
+        conn.fbuf.deinit(alloc);
+        alloc.destroy(conn);
+    }
+
+    // --- HTTP Upgrade ---
+    var key_bytes: [16]u8 = undefined;
+    var ks: u32 = conn.mask;
+    for (&key_bytes) |*b| {
+        ks = nextMask(&ks);
+        b.* = @truncate(ks);
+    }
+    var key_b64: [24]u8 = undefined;
+    b64encode24(&key_bytes, &key_b64);
+
+    var req = std.ArrayList(u8){};
+    defer req.deinit(alloc);
+    const w = req.writer(alloc);
+    w.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n", .{ path, host, key_b64 }) catch {
+        return .{ .err = .{ .code = 0, .msg = "out of memory building upgrade request" } };
+    };
+    sslWriteAll(conn, req.items) catch {
+        return .{ .err = .{ .code = 0, .msg = "upgrade request write failed" } };
+    };
+
+    // Read until the header terminator, then require a 101.
+    while (std.mem.indexOf(u8, conn.rbuf.items, "\r\n\r\n") == null) {
+        if (fillRbuf(conn, conn.rbuf.items.len + 1) != .ok) {
+            return .{ .err = .{ .code = 0, .msg = "upgrade response read failed" } };
+        }
+        if (conn.rbuf.items.len > 16384) {
+            return .{ .err = .{ .code = 0, .msg = "upgrade response too large" } };
+        }
+    }
+    const end = std.mem.indexOf(u8, conn.rbuf.items, "\r\n\r\n").? + 4;
+    const head = conn.rbuf.items[0..end];
+    const is_101 = std.mem.startsWith(u8, head, "HTTP/1.1 101") or
+        std.mem.startsWith(u8, head, "HTTP/1.0 101");
+    if (!is_101) {
+        return .{ .err = .{ .code = 0, .msg = "upgrade refused — expected 101 Switching Protocols" } };
+    }
+    consumeRbuf(conn, end);
+
+    return .{ .ok = conn };
+}
+
+// ============================================================================
+// send — one masked frame per call (text opcode=1, binary opcode=2).
+// ============================================================================
+
+~[retain]pub tor client.send { conn: *Client<!open>, opcode: u8, payload: string<*@scoped> }
+| ok *Client<open!>
+| err { conn: *Client<open!>, code: c_ulong, msg: string }
+
+~proc client.send|zig {
+    if (conn.closed) {
+        return .{ .err = .{ .conn = conn, .code = 0, .msg = "connection already closed" } };
+    }
+    sendFrame(conn, opcode, payload) catch |e| {
+        const m = switch (e) {
+            error.OutOfMemory => "out of memory masking payload",
+            error.WriteFailed => "SSL_write failed",
+        };
+        return .{ .err = .{ .conn = conn, .code = 0, .msg = conn.allocator.dupe(u8, m) catch m } };
+    };
+    return .{ .ok = conn };
+}
+
+// ============================================================================
+// recv — one complete (reassembled) message per call. Ping is auto-ponged
+// and never surfaced; pong is consumed silently. Payload borrows conn buffers.
+// ============================================================================
+
+~[retain]pub tor client.recv { conn: *Client<!open> }
+| message { conn: *Client<open!>, opcode: u8, payload: []u8 }
+| close { conn: *Client<open!>, code: u16, reason: []u8 }
+| err { conn: *Client<open!>, code: c_ulong, msg: string }
+
+// recv.timeout — same as recv but arms SO_RCVTIMEO for `ms` milliseconds;
+// a socket timeout surfaces as `| timeout` carrying the conn back so the
+// caller can run other work (heartbeats, timers) between dispatches.
+~[retain]pub tor client.recv.timeout { conn: *Client<!open>, ms: i64 }
+| message { conn: *Client<open!>, opcode: u8, payload: []u8 }
+| timeout *Client<open!>
+| close { conn: *Client<open!>, code: u16, reason: []u8 }
+| err { conn: *Client<open!>, code: c_ulong, msg: string }
+
+const RecvResult = union(enum) {
+    message: struct { opcode: u8, payload: []u8 },
+    close: struct { code: u16, reason: []u8 },
+    err: struct { code: c_ulong, msg: []const u8 },
+    timeout: void,
+};
+
+fn recvInner(conn: *Client) RecvResult {
+    const alloc = conn.allocator;
+    while (true) {
+        switch (fillRbuf(conn, conn.rbuf.items.len + 2)) {
+            .ok => {},
+            .wouldblock => return .timeout,
+            .eof => {
+                if (conn.rbuf.items.len == 0) {
+                    return .{ .close = .{ .code = 1006, .reason = &.{} } };
+                }
+                return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "TLS read failed mid-frame") catch "read failed" } };
+            },
+            .err => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "TLS read failed") catch "read failed" } },
+        }
+        const h = conn.rbuf.items;
+        const b0 = h[0];
+        const b1 = h[1];
+        const fin = (b0 & 0x80) != 0;
+        const op: u8 = b0 & 0x0f;
+        const masked = (b1 & 0x80) != 0;
+        var len: usize = b1 & 0x7f;
+        var hlen: usize = 2;
+        if (len == 126) {
+            switch (fillRbuf(conn, 4)) {
+                .ok => {},
+                .wouldblock => return .timeout,
+                else => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "short extended length") catch "short extended length" } },
+            }
+            len = std.mem.readInt(u16, conn.rbuf.items[2..4], .big);
+            hlen = 4;
+        } else if (len == 127) {
+            switch (fillRbuf(conn, 10)) {
+                .ok => {},
+                .wouldblock => return .timeout,
+                else => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "short extended length") catch "short extended length" } },
+            }
+            len = @intCast(std.mem.readInt(u64, conn.rbuf.items[2..10], .big));
+            hlen = 10;
+        }
+        if (masked) hlen += 4;
+        const total = hlen + len;
+        if (total > 16 * 1024 * 1024) {
+            return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "frame too large") catch "frame too large" } };
+        }
+        switch (fillRbuf(conn, total)) {
+            .ok => {},
+            .wouldblock => return .timeout,
+            else => return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "incomplete frame") catch "incomplete frame" } },
+        }
+        const frame = conn.rbuf.items;
+        var payload = frame[hlen..total];
+        var mask_key: [4]u8 = undefined;
+        if (masked) {
+            @memcpy(&mask_key, frame[hlen - 4 .. hlen]);
+            for (payload, 0..) |*b, i| b.* ^= mask_key[i & 3];
+        }
+        consumeRbuf(conn, total);
+
+        switch (op) {
+            0x1, 0x2 => { // text / binary
+                if (fin) {
+                    if (conn.frag_op != 0) {
+                        return .{ .err = .{ .code = 1002, .msg = alloc.dupe(u8, "new data frame during fragmented message") catch "protocol error" } };
+                    }
+                    // Copy into fbuf BEFORE returning: payload points into
+                    // rbuf, and consumeRbuf's tail-shift would overwrite it
+                    // when the next frame is already buffered (pipelining).
+                    conn.fbuf.clearRetainingCapacity();
+                    conn.fbuf.appendSlice(alloc, payload) catch {
+                        return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "out of memory buffering message") catch "oom" } };
+                    };
+                    return .{ .message = .{ .opcode = op, .payload = conn.fbuf.items } };
+                }
+                conn.frag_op = op;
+                conn.fbuf.clearRetainingCapacity();
+                conn.fbuf.appendSlice(alloc, payload) catch {
+                    return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "out of memory buffering fragment") catch "oom" } };
+                };
+            },
+            0x0 => { // continuation
+                if (conn.frag_op == 0) {
+                    return .{ .err = .{ .code = 1002, .msg = alloc.dupe(u8, "continuation with no fragmented message") catch "protocol error" } };
+                }
+                conn.fbuf.appendSlice(alloc, payload) catch {
+                    return .{ .err = .{ .code = 0, .msg = alloc.dupe(u8, "out of memory buffering fragment") catch "oom" } };
+                };
+                if (fin) {
+                    const fop = conn.frag_op;
+                    conn.frag_op = 0;
+                    return .{ .message = .{ .opcode = fop, .payload = conn.fbuf.items } };
+                }
+            },
+            0x8 => { // close
+                var code: u16 = 1005;
+                var reason: []u8 = &.{};
+                if (payload.len >= 2) {
+                    code = std.mem.readInt(u16, payload[0..2], .big);
+                    if (payload.len > 2) reason = payload[2..];
+                }
+                conn.closed = true;
+                return .{ .close = .{ .code = code, .reason = reason } };
+            },
+            0x9 => { // ping → auto-pong, keep reading
+                if (!conn.closed) {
+                    sendFrame(conn, 0xA, payload) catch {};
+                }
+            },
+            0xA => {}, // pong — consume silently
+            else => {
+                return .{ .err = .{ .code = 1002, .msg = alloc.dupe(u8, "reserved/unknown opcode") catch "protocol error" } };
+            },
+        }
+    }
+}
+
+~proc client.recv|zig {
+    setRxTimeout(conn, null);
+    return switch (recvInner(conn)) {
+        .message => |m| .{ .message = .{ .conn = conn, .opcode = m.opcode, .payload = m.payload } },
+        .close => |cl| .{ .close = .{ .conn = conn, .code = cl.code, .reason = cl.reason } },
+        .err => |e| .{ .err = .{ .conn = conn, .code = e.code, .msg = e.msg } },
+        .timeout => .{ .err = .{ .conn = conn, .code = 0, .msg = "unexpected timeout" } },
+    };
+}
+
+~proc client.recv.timeout|zig {
+    setRxTimeout(conn, ms);
+    return switch (recvInner(conn)) {
+        .message => |m| .{ .message = .{ .conn = conn, .opcode = m.opcode, .payload = m.payload } },
+        .timeout => .{ .timeout = conn },
+        .close => |cl| .{ .close = .{ .conn = conn, .code = cl.code, .reason = cl.reason } },
+        .err => |e| .{ .err = .{ .conn = conn, .code = e.code, .msg = e.msg } },
+    };
+}
+
+// ============================================================================
+// close — close frame (best effort) + TLS shutdown + free the whole chain.
+// ============================================================================
+
+~[retain]pub tor client.close { conn: *Client<!open|closing> }
+| ok
+| err Error
+
+~proc client.close|zig {
+    const alloc = conn.allocator;
+    if (!conn.closed) {
+        var cp: [2]u8 = undefined;
+        std.mem.writeInt(u16, &cp, 1000, .big);
+        sendFrame(conn, 0x8, &cp) catch {};
+        conn.closed = true;
+    }
+    if (conn.ssl) |s| {
+        _ = c.SSL_shutdown(s);
+        c.SSL_free(s);
+    }
+    if (conn.owns_ctx) {
+        if (conn.ctx) |x| c.SSL_CTX_free(x);
+    }
+    if (conn.fd >= 0) std.posix.close(@intCast(conn.fd));
+    conn.rbuf.deinit(alloc);
+    conn.fbuf.deinit(alloc);
+    alloc.destroy(conn);
+    return .ok;
+}

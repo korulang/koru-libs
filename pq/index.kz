@@ -39,7 +39,11 @@ pub const Result = struct {
 | err string
 
 ~proc connect|zig {
-    const handle = c.PQconnectdb(conninfo.ptr);
+    // PQconnectdb parses a C string — koru `string` is []const u8 with no
+    // sentinel (frag-string-is-not-nul-terminated); dupeZ for the call.
+    const zconninfo = std.heap.page_allocator.dupeZ(u8, conninfo) catch unreachable;
+    defer std.heap.page_allocator.free(zconninfo);
+    const handle = c.PQconnectdb(zconninfo.ptr);
     if (handle == null or c.PQstatus(handle) != c.CONNECTION_OK) {
         // PQerrorMessage's pointer is owned by the connection handle and is
         // invalidated the instant PQfinish runs — dupe it into an owned
@@ -75,11 +79,18 @@ pub const Result = struct {
 | err string
 
 ~proc exec|zig {
-    const res = c.PQexec(conn.handle, sql.ptr);
+    const zsql = std.heap.page_allocator.dupeZ(u8, sql) catch unreachable;
+    defer std.heap.page_allocator.free(zsql);
+    const res = c.PQexec(conn.handle, zsql.ptr);
     if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     c.PQclear(res);
     return .{ .ok = .{} };
@@ -92,11 +103,18 @@ pub const Result = struct {
 | err string
 
 ~proc query|zig {
-    const res = c.PQexec(conn.handle, sql.ptr);
+    const zsql = std.heap.page_allocator.dupeZ(u8, sql) catch unreachable;
+    defer std.heap.page_allocator.free(zsql);
+    const res = c.PQexec(conn.handle, zsql.ptr);
     if (c.PQresultStatus(res) == c.PGRES_FATAL_ERROR) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     if (c.PQntuples(res) == 0) {
         c.PQclear(res);
@@ -123,7 +141,9 @@ pub const Result = struct {
 | no-such-col
 
 ~proc result.col|zig {
-    const field_num = c.PQfnumber(result.handle, col.ptr);
+    const zcol = std.heap.page_allocator.dupeZ(u8, col) catch unreachable;
+    defer std.heap.page_allocator.free(zcol);
+    const field_num = c.PQfnumber(result.handle, zcol.ptr);
     if (field_num < 0) return .{ .no_such_col = .{} };
     if (c.PQgetisnull(result.handle, @intCast(row), field_num) == 1) return .{ .is_null = .{} };
     const val = c.PQgetvalue(result.handle, @intCast(row), field_num);
@@ -158,7 +178,9 @@ pub const Result = struct {
 | err string
 
 ~proc connect-start|zig {
-    const handle = c.PQconnectStart(conninfo.ptr);
+    const zconninfo = std.heap.page_allocator.dupeZ(u8, conninfo) catch unreachable;
+    defer std.heap.page_allocator.free(zconninfo);
+    const handle = c.PQconnectStart(zconninfo.ptr);
     if (handle == null) {
         const msg = "out of memory starting connection";
         return .{ .err = msg };
@@ -247,9 +269,12 @@ pub const Result = struct {
 | err string
 
 ~proc send-query|zig {
-    if (c.PQsendQuery(conn.handle, sql.ptr) == 0) {
+    const zsql = std.heap.page_allocator.dupeZ(u8, sql) catch unreachable;
+    defer std.heap.page_allocator.free(zsql);
+    if (c.PQsendQuery(conn.handle, zsql.ptr) == 0) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
-        return .{ .err = msg };
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
+        return .{ .err = owned_msg };
     }
     return .{ .sent = .{} };
 }
@@ -264,7 +289,8 @@ pub const Result = struct {
 ~proc consume-input|zig {
     if (c.PQconsumeInput(conn.handle) == 0) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
-        return .{ .err = msg };
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
+        return .{ .err = owned_msg };
     }
     return .{ .ok = .{} };
 }
@@ -295,8 +321,11 @@ pub const Result = struct {
     const st = c.PQresultStatus(res);
     if (st == c.PGRES_FATAL_ERROR or st == c.PGRES_BAD_RESPONSE or st == c.PGRES_NONFATAL_ERROR) {
         const msg = std.mem.span(c.PQresultErrorMessage(res));
+        // PQclear frees res — dupe the message first or the err string
+        // dangles into freed memory the moment it returns.
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     if (c.PQntuples(res) == 0) {
         c.PQclear(res);
@@ -334,8 +363,13 @@ pub const Result = struct {
     const res = c.PQexec(conn.handle, "BEGIN");
     if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     c.PQclear(res);
     const tx = std.heap.page_allocator.create(Conn) catch unreachable;
@@ -375,8 +409,13 @@ pub const Result = struct {
     const res = c.PQexec(conn.handle, "ROLLBACK");
     if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     c.PQclear(res);
     const settled = std.heap.page_allocator.create(Conn) catch unreachable;
@@ -394,12 +433,19 @@ pub const Result = struct {
 | err string
 
 ~proc tx.query|zig {
-    const res = c.PQexec(conn.handle, sql.ptr);
+    const zsql = std.heap.page_allocator.dupeZ(u8, sql) catch unreachable;
+    defer std.heap.page_allocator.free(zsql);
+    const res = c.PQexec(conn.handle, zsql.ptr);
     const st = c.PQresultStatus(res);
     if (st == c.PGRES_FATAL_ERROR or st == c.PGRES_BAD_RESPONSE or st == c.PGRES_NONFATAL_ERROR) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     if (c.PQntuples(res) == 0) {
         c.PQclear(res);
@@ -423,14 +469,32 @@ pub const Result = struct {
 | err string
 
 ~proc exec-params|zig {
-    var vals = std.heap.page_allocator.alloc(?[*:0]const u8, params.len) catch unreachable;
-    defer std.heap.page_allocator.free(vals);
-    for (params, 0..) |p, i| vals[i] = p.ptr;
-    const res = c.PQexecParams(conn.handle, sql.ptr, @intCast(params.len), null, vals.ptr, null, null, 0);
+    const alloc = std.heap.page_allocator;
+    // libpq reads param values as C strings (paramLengths is null) — dupeZ
+    // each, same contract as the sql text (frag-string-is-not-nul-terminated).
+    var zparams = alloc.alloc([:0]u8, params.len) catch unreachable;
+    defer {
+        for (zparams) |z| alloc.free(z);
+        alloc.free(zparams);
+    }
+    var vals = alloc.alloc(?[*:0]const u8, params.len) catch unreachable;
+    defer alloc.free(vals);
+    for (params, 0..) |p, i| {
+        zparams[i] = alloc.dupeZ(u8, p) catch unreachable;
+        vals[i] = zparams[i].ptr;
+    }
+    const zsql = alloc.dupeZ(u8, sql) catch unreachable;
+    defer alloc.free(zsql);
+    const res = c.PQexecParams(conn.handle, zsql.ptr, @intCast(params.len), null, vals.ptr, null, null, 0);
     if (c.PQresultStatus(res) == c.PGRES_FATAL_ERROR) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     if (c.PQntuples(res) == 0) {
         c.PQclear(res);
@@ -446,11 +510,23 @@ pub const Result = struct {
 | err string
 
 ~proc prepare|zig {
-    const res = c.PQprepare(conn.handle, name.ptr, sql.ptr, 0, null);
+    // stmt_name len 0 means strlen; sql likewise — both need C strings.
+    const zname = std.heap.page_allocator.dupeZ(u8, name) catch unreachable;
+    const zsql = std.heap.page_allocator.dupeZ(u8, sql) catch unreachable;
+    defer {
+        std.heap.page_allocator.free(zname);
+        std.heap.page_allocator.free(zsql);
+    }
+    const res = c.PQprepare(conn.handle, zname.ptr, zsql.ptr, 0, null);
     if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     c.PQclear(res);
     return .{ .ok = .{} };
@@ -462,14 +538,30 @@ pub const Result = struct {
 | err string
 
 ~proc exec-prepared|zig {
-    var vals = std.heap.page_allocator.alloc(?[*:0]const u8, params.len) catch unreachable;
-    defer std.heap.page_allocator.free(vals);
-    for (params, 0..) |p, i| vals[i] = p.ptr;
-    const res = c.PQexecPrepared(conn.handle, name.ptr, @intCast(params.len), vals.ptr, null, null, 0);
+    const alloc = std.heap.page_allocator;
+    const zname = alloc.dupeZ(u8, name) catch unreachable;
+    defer alloc.free(zname);
+    var zparams = alloc.alloc([:0]u8, params.len) catch unreachable;
+    defer {
+        for (zparams) |z| alloc.free(z);
+        alloc.free(zparams);
+    }
+    var vals = alloc.alloc(?[*:0]const u8, params.len) catch unreachable;
+    defer alloc.free(vals);
+    for (params, 0..) |p, i| {
+        zparams[i] = alloc.dupeZ(u8, p) catch unreachable;
+        vals[i] = zparams[i].ptr;
+    }
+    const res = c.PQexecPrepared(conn.handle, zname.ptr, @intCast(params.len), vals.ptr, null, null, 0);
     if (c.PQresultStatus(res) == c.PGRES_FATAL_ERROR) {
         const msg = std.mem.span(c.PQerrorMessage(conn.handle));
+        // err string outlives this call — the span is conn-owned and dies
+        // on the next operation; dupe before PQclear/return
+        // (frag-string-is-not-nul-terminated: lifetime is the sibling
+        // contract to termination).
+        const owned_msg = std.heap.page_allocator.dupe(u8, msg) catch unreachable;
         c.PQclear(res);
-        return .{ .err = msg };
+        return .{ .err = owned_msg };
     }
     if (c.PQntuples(res) == 0) {
         c.PQclear(res);

@@ -1,0 +1,6 @@
+{
+  "name": "koru-libs-v3",
+  "paths": {
+    "koru": "."
+  }
+}

@@ -80,6 +80,8 @@ const std = @import("std");
     // board must not clobber history — see the write gate below).
     var sel_categories = std.ArrayListUnmanaged([]const u8){};
     var sel_tags = std.ArrayListUnmanaged([]const u8){};
+    var sel_root: []const u8 = "";
+    var sel_match: []const u8 = "";
     var arg_i: usize = 0;
     while (arg_i < argv.len) : (arg_i += 1) {
         const arg = argv[arg_i];
@@ -103,12 +105,30 @@ const std = @import("std");
             sel_tags.append(a, arg["--tag=".len..]) catch {};
         } else if (std.mem.eql(u8, arg, "--smoke")) {
             sel_categories.append(a, "smoke") catch {};
+        } else if (std.mem.eql(u8, arg, "--root")) {
+            arg_i += 1;
+            if (arg_i >= argv.len) {
+                std.debug.print("--root needs a directory\n", .{});
+                std.process.exit(1);
+            }
+            sel_root = argv[arg_i];
+        } else if (std.mem.startsWith(u8, arg, "--root=")) {
+            sel_root = arg["--root=".len..];
+        } else if (std.mem.eql(u8, arg, "--match") or std.mem.eql(u8, arg, "-m")) {
+            arg_i += 1;
+            if (arg_i >= argv.len) {
+                std.debug.print("--match needs a substring\n", .{});
+                std.process.exit(1);
+            }
+            sel_match = argv[arg_i];
+        } else if (std.mem.startsWith(u8, arg, "--match=")) {
+            sel_match = arg["--match=".len..];
         } else {
-            std.debug.print("unknown flag: {s} (selection: --category <name> / --tag <name> / --smoke)\n", .{arg});
+            std.debug.print("unknown flag: {s} (selection: --category <name> / --tag <name> / --smoke / --root <dir> / --match <substr>)\n", .{arg});
             std.process.exit(1);
         }
     }
-    const filtered = sel_categories.items.len > 0 or sel_tags.items.len > 0;
+    const filtered = sel_categories.items.len > 0 or sel_tags.items.len > 0 or sel_match.len > 0;
 
     // `legacy_kind` marks a case that still declares "kind" in its JSON block —
     // retired in v3 (expectations moved into the test file); scored as a loud
@@ -211,6 +231,71 @@ const std = @import("std");
         }
     }
 
+    // ---- --root discovery: walk a test tree, emit a case per dir holding an
+    // input.{k,kz,kjs} — the board's directory convention, no suite.k regen.
+    if (sel_root.len > 0) {
+        const Frame = struct { path: []const u8, rel: []const u8 };
+        var stack = std.ArrayListUnmanaged(Frame){};
+        stack.append(a, .{ .path = sel_root, .rel = "" }) catch {};
+        const junk = [_][]const u8{ "obj", "bin", "zig-out", "zig-cache", ".zig-cache", "node_modules", "dist", "_build" };
+        var head: usize = 0;
+        while (head < stack.items.len) : (head += 1) {
+            const f = stack.items[head];
+            var dh = std.fs.cwd().openDir(f.path, .{ .iterate = true }) catch continue;
+            var it = dh.iterate();
+            var has_input = false;
+            var input_rank: i32 = 100;
+            var input_name: []const u8 = "";
+            var subdirs = std.ArrayListUnmanaged([]const u8){};
+            while (it.next() catch null) |entry| {
+                if (entry.kind == .directory) {
+                    if (entry.name.len == 0 or entry.name[0] == '.') continue;
+                    var is_junk = false;
+                    for (junk) |j| {
+                        if (std.mem.eql(u8, entry.name, j)) { is_junk = true; break; }
+                    }
+                    if (is_junk) continue;
+                    const dname_dup = a.dupe(u8, entry.name) catch continue;
+                    subdirs.append(a, dname_dup) catch {};
+                } else if (entry.kind == .file) {
+                    // Bash picks input.kz, then input.k — .kjs only when it's the
+                    // sole entry (JS-flavored source, still zig-backend scored).
+                    const r: i32 = if (std.mem.eql(u8, entry.name, "input.kz")) 0
+                        else if (std.mem.eql(u8, entry.name, "input.k")) 1
+                        else if (std.mem.eql(u8, entry.name, "input.kjs")) 2
+                        else 100;
+                    if (r < input_rank) {
+                        input_rank = r;
+                        has_input = true;
+                        input_name = a.dupe(u8, entry.name) catch "";
+                    }
+                }
+            }
+            dh.close();
+            if (has_input) {
+                const dname = if (f.rel.len > 0) f.rel else std.fs.path.basename(sel_root);
+                var cats = std.ArrayListUnmanaged([]const u8){};
+                cats.append(a, "discovered") catch {};
+                var seg_it = std.mem.splitScalar(u8, f.rel, '/');
+                while (seg_it.next()) |seg| {
+                    if (seg.len > 0) cats.append(a, seg) catch {};
+                }
+                const fpath = std.fs.path.join(a, &.{ f.path, input_name }) catch continue;
+                cases.append(a, .{ .name = dname, .file = fpath, .legacy_kind = false, .categories = cats.items, .tags = &.{} }) catch {};
+            } else {
+                for (subdirs.items) |sd| {
+                    const cpath = std.fs.path.join(a, &.{ f.path, sd }) catch continue;
+                    const crel = if (f.rel.len == 0) sd else std.fmt.allocPrint(a, "{s}/{s}", .{ f.rel, sd }) catch continue;
+                    stack.append(a, .{ .path = cpath, .rel = crel }) catch {};
+                }
+            }
+        }
+        if (cases.items.len == 0) {
+            std.debug.print("--root '{s}': no test dirs found (nothing holds an input.k/.kz/.kjs)\n", .{sel_root});
+            std.process.exit(1);
+        }
+    }
+
     if (cases.items.len == 0) {
         std.debug.print("No test cases declared.\n", .{});
         return;
@@ -219,7 +304,9 @@ const std = @import("std");
     // ---- run + board ----
     var run_count: usize = 0;
     for (cases.items) |c| {
-        if (!filtered or matchesSelection(c, sel_categories.items, sel_tags.items)) run_count += 1;
+        const sel_ok = !filtered or matchesSelection(c, sel_categories.items, sel_tags.items);
+        const match_ok = sel_match.len == 0 or std.mem.indexOf(u8, c.name, sel_match) != null;
+        if (sel_ok and match_ok) run_count += 1;
     }
     if (run_count == 0) {
         std.debug.print("Selection matched no cases — the filter is a lie, not a fast path.\n", .{});
@@ -274,8 +361,10 @@ const std = @import("std");
 
     var passed: usize = 0;
     var failed: usize = 0;
+    var unscored_count: usize = 0;
     for (cases.items) |c| {
         if (filtered and !matchesSelection(c, sel_categories.items, sel_tags.items)) continue;
+        if (sel_match.len > 0 and std.mem.indexOf(u8, c.name, sel_match) == null) continue;
         const dir = std.fs.path.dirname(c.file) orelse ".";
         const base = std.fs.path.basename(c.file);
         // Traverse via the overridable `run` seam — a user can swap this whole
@@ -311,6 +400,11 @@ const std = @import("std");
                 while (it.next()) |diag_line| {
                     std.debug.print("      \x1b[2m{s}\x1b[0m\n", .{diag_line});
                 }
+            },
+            .unscored => |reason| {
+                unscored_count += 1;
+                std.debug.print("  \x1b[33m?\x1b[0m {s}\n", .{c.name});
+                std.debug.print("      \x1b[2m{s}\x1b[0m\n", .{reason});
             },
         }
     }
@@ -431,6 +525,7 @@ const std = @import("std");
 }
 | passed
 | failed string
+| unscored string
 
 // Default = a FLOW that delegates to the zig executor and re-produces `score`'s
 // own branches. Using a flow default (not a bare `~proc score|zig`) is what
@@ -439,6 +534,7 @@ const std = @import("std");
 ~score = run-exec(dir, base, allocator)
 | passed => passed
 | failed f => failed f
+| unscored u => unscored u
 
 // The actual subprocess executor (leaf zig work), behind the flow above.
 // Drives koruc, walks the test's own AST (program.ast.json) for its declared
@@ -450,8 +546,614 @@ const std = @import("std");
 }
 | passed
 | failed string
+| unscored string
 
 ~proc run-exec|zig {
+    // ---- marker-file mode: a test DIRECTORY carrying the koru board's marker
+    // algebra (MUST_RUN / MUST_ERROR / EXPECT / expected.txt / …) is scored by
+    // DirScore below — the board's own spelling, read natively. Inline //~ and
+    // AST markers remain the library-suite spelling; a dir never mixes them.
+    // Every marker spelling string-matched below is RULED by the bash
+    // board's own harness (koru/scripts/regression_lib.sh) — this scorer
+    // ports them, it does not invent them: MUST_*/EXPECT*/expected.* /
+    // expected_patterns.txt (~line 229-280), state markers TODO/SKIP/
+    // BROKEN/BENCHMARK at test AND category level (~647-727), PARSER_TEST
+    // + expected.json via --ast-json (~898-930), post.sh contract
+    // (~1494/1819/1936), COMPILER_FLAGS/ARGS/STDIN feeds (~891/1660),
+    // .kjs node pipeline (~424-430), LANGUAGES as cross-target record
+    // only (KORU_CROSS_TARGETS=off ~151).
+    const DirScore = struct {
+        const Verdict = enum { passed, failed, unscored };
+        const Result = struct { verdict: Verdict, msg: []const u8 };
+
+        fn exists(g: std.mem.Allocator, td: []const u8, name: []const u8) bool {
+            const p = std.fs.path.join(g, &.{ td, name }) catch return false;
+            std.fs.cwd().access(p, .{}) catch return false;
+            return true;
+        }
+        fn slurp(g: std.mem.Allocator, td: []const u8, name: []const u8) []const u8 {
+            const p = std.fs.path.join(g, &.{ td, name }) catch return "";
+            return std.fs.cwd().readFileAlloc(g, p, 4 * 1024 * 1024) catch "";
+        }
+        fn unscored(msg: []const u8) Result {
+            return .{ .verdict = .unscored, .msg = msg };
+        }
+        fn failed(msg: []const u8) Result {
+            return .{ .verdict = .failed, .msg = msg };
+        }
+        fn hasLeak(text: []const u8) bool {
+            if (std.mem.indexOf(u8, text, "KORU LEAK CHECK FAILED") != null) return true;
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |l| {
+                if (std.mem.indexOf(u8, l, "memory address") != null and
+                    std.mem.indexOf(u8, l, "leaked") != null) return true;
+            }
+            return false;
+        }
+        // Per-line trailing-whitespace trim on both sides, then byte compare —
+        // the board's expected.txt semantics (sed 's/[[:space:]]*$//').
+        fn trimLineEnd(g: std.mem.Allocator, s: []const u8) []const u8 {
+            var out = std.ArrayListUnmanaged(u8){};
+            var it = std.mem.splitScalar(u8, s, '\n');
+            while (it.next()) |raw| {
+                var line = raw;
+                if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                while (line.len > 0 and (line[line.len - 1] == ' ' or line[line.len - 1] == '\t'))
+                    line = line[0 .. line.len - 1];
+                out.appendSlice(g, line) catch {};
+                out.append(g, '\n') catch {};
+            }
+            return out.items;
+        }
+        fn outputsEqual(g: std.mem.Allocator, actual: []const u8, expected: []const u8) bool {
+            const a = trimLineEnd(g, actual);
+            const e = trimLineEnd(g, expected);
+            // Trailing newlines are insignificant — the board compares through
+            // command substitution, which strips them all.
+            return std.mem.eql(u8, std.mem.trimRight(u8, a, "\n"), std.mem.trimRight(u8, e, "\n"));
+        }
+        // expected_patterns.txt — each non-empty non-comment line is a POSIX
+        // ERE that must match somewhere in the stage's raw output. The bash
+        // board literally runs `grep -qE`; we do the same against a written
+        // capture so semantics can't drift.
+        fn patternsMatch(g: std.mem.Allocator, td: []const u8, output: []const u8, patterns: anytype) ?[]const u8 {
+            if (patterns.items.len == 0) return null;
+            const tmp = std.fs.path.join(g, &.{ td, "native_actual.txt" }) catch return "oom";
+            std.fs.cwd().writeFile(.{ .sub_path = tmp, .data = output }) catch return "cannot write patterns capture";
+            var bad: usize = 0;
+            for (patterns.items) |p| {
+                const gr = std.process.Child.run(.{
+                    .allocator = g,
+                    .argv = &[_][]const u8{ "grep", "-Eq", "--", p, "native_actual.txt" },
+                    .cwd = td,
+                }) catch return "grep failed to spawn";
+                const ok = gr.term == .Exited and gr.term.Exited == 0;
+                g.free(gr.stdout);
+                g.free(gr.stderr);
+                if (!ok) bad += 1;
+            }
+            if (bad == 0) return null;
+            return std.fmt.allocPrint(g, "{d} expected_patterns.txt pattern(s) unmatched", .{bad}) catch "patterns unmatched";
+        }
+
+        // ERROR_AT <line>[:<col>] — some diagnostic's `-->` location must point
+        // there. Diagnostics look like `--> file.kz:LINE:COL`.
+        fn errorAt(stderr_text: []const u8, spec: []const u8) bool {
+            var want_line: i64 = -1;
+            var want_col: i64 = -1;
+            var it = std.mem.splitScalar(u8, spec, ':');
+            if (it.next()) |ls| want_line = std.fmt.parseInt(i64, std.mem.trim(u8, ls, " "), 10) catch -1;
+            if (it.next()) |cs| want_col = std.fmt.parseInt(i64, std.mem.trim(u8, cs, " "), 10) catch -1;
+            if (want_line < 0) return false;
+            var lines = std.mem.splitScalar(u8, stderr_text, '\n');
+            while (lines.next()) |l| {
+                const arrow = std.mem.indexOf(u8, l, "-->") orelse continue;
+                const loc = std.mem.trim(u8, l[arrow + 3 ..], " \t");
+                // trailing token(s): ...:LINE:COL or ...:LINE
+                const c1 = std.mem.lastIndexOfScalar(u8, loc, ':') orelse continue;
+                const col_s = loc[c1 + 1 ..];
+                const c2 = std.mem.lastIndexOfScalar(u8, loc[0..c1], ':') orelse continue;
+                const line_s = loc[c2 + 1 .. c1];
+                const aline = std.fmt.parseInt(i64, line_s, 10) catch continue;
+                const acol = std.fmt.parseInt(i64, col_s, 10) catch -1;
+                if (aline == want_line and (want_col < 0 or acol == want_col)) return true;
+            }
+            return false;
+        }
+
+        const TimedRun = struct {
+            exited_zero: bool,
+            timed_out: bool,
+            stdout: []const u8,
+            stderr: []const u8,
+            spawn_err: ?[]const u8,
+        };
+        const PipeReader = struct { file: std.fs.File, list: *std.ArrayListUnmanaged(u8), g: std.mem.Allocator };
+        fn pipeReader(a: PipeReader) void {
+            var buf: [16384]u8 = undefined;
+            while (true) {
+                const n = std.posix.read(a.file.handle, &buf) catch break;
+                if (n == 0) break;
+                a.list.appendSlice(a.g, buf[0..n]) catch break;
+            }
+        }
+        // The board's run phase is `timeout T prog args <STDIN >out 2>&1`.
+        // Child.run can't feed stdin or enforce a deadline, so this spawns
+        // directly: pipes drained on threads (no 64KB deadlock), stdin written
+        // before the waitpid poll, SIGKILL + reap on timeout.
+        fn runTimed(g: std.mem.Allocator, argv: []const []const u8, cwd: []const u8, stdin_data: ?[]const u8, timeout_ms: i64) TimedRun {
+            var child = std.process.Child.init(argv, g);
+            child.cwd = cwd;
+            child.stdin_behavior = if (stdin_data != null) .Pipe else .Ignore;
+            child.stdout_behavior = .Pipe;
+            child.stderr_behavior = .Pipe;
+            child.spawn() catch return .{ .exited_zero = false, .timed_out = false, .stdout = "", .stderr = "", .spawn_err = "spawn failed" };
+            var so: std.ArrayListUnmanaged(u8) = .{};
+            var se: std.ArrayListUnmanaged(u8) = .{};
+            const t_so = std.Thread.spawn(.{}, pipeReader, .{PipeReader{ .file = child.stdout.?, .list = &so, .g = g }}) catch null;
+            const t_se = std.Thread.spawn(.{}, pipeReader, .{PipeReader{ .file = child.stderr.?, .list = &se, .g = g }}) catch null;
+            if (child.stdin) |sf| {
+                if (stdin_data) |sd| {
+                    var off: usize = 0;
+                    while (off < sd.len) {
+                        const n = std.posix.write(sf.handle, sd[off..]) catch break;
+                        if (n == 0) break;
+                        off += n;
+                    }
+                }
+                sf.close();
+            }
+            var timed_out = false;
+            var exited_zero = false;
+            const deadline = std.time.milliTimestamp() + timeout_ms;
+            while (true) {
+                const r = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                if (r.pid != 0) {
+                    exited_zero = (r.status & 0x7f) == 0 and ((r.status >> 8) & 0xff) == 0;
+                    break;
+                }
+                if (std.time.milliTimestamp() >= deadline) {
+                    timed_out = true;
+                    _ = std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                    _ = std.posix.waitpid(child.id, 0);
+                    break;
+                }
+                std.Thread.sleep(5 * std.time.ns_per_ms);
+            }
+            if (t_so) |t| t.join();
+            if (t_se) |t| t.join();
+            return .{ .exited_zero = exited_zero, .timed_out = timed_out, .stdout = so.items, .stderr = se.items, .spawn_err = null };
+        }
+        // The board's post.sh contract: `KORU_INPUT=<input> PATH=<koru-bin>:$PATH
+        // bash post.sh` in the test dir, output to post.log, exit 0 = pass.
+        // Materializes actual.txt (run output) and `output` (the board's binary
+        // name — koruc one-shot emits a.out) before invoking. Returns null on
+        // pass, a failure message otherwise.
+        fn runPostSh(g: std.mem.Allocator, td: []const u8, bn: []const u8, koru_cwd: []const u8, actual: ?[]const u8, extra_env: []const []const u8) ?[]const u8 {
+            if (actual) |a| {
+                const ap = std.fs.path.join(g, &.{ td, "actual.txt" }) catch return "oom";
+                std.fs.cwd().writeFile(.{ .sub_path = ap, .data = a }) catch return "cannot write actual.txt for post.sh";
+            }
+            if (exists(g, td, "a.out")) {
+                _ = std.process.Child.run(.{ .allocator = g, .argv = &[_][]const u8{ "cp", "a.out", "output" }, .cwd = td }) catch {};
+            }
+            const bin_dir = std.fs.path.join(g, &.{ koru_cwd, "zig-out", "bin" }) catch koru_cwd;
+            const old_path = std.posix.getenv("PATH") orelse "";
+            const full_path = std.fmt.allocPrint(g, "{s}:{s}", .{ bin_dir, old_path }) catch old_path;
+            const kin = std.fmt.allocPrint(g, "KORU_INPUT={s}", .{bn}) catch bn;
+            const penv = std.fmt.allocPrint(g, "PATH={s}", .{full_path}) catch full_path;
+            var pargv = std.ArrayListUnmanaged([]const u8){};
+            pargv.append(g, "env") catch {};
+            pargv.append(g, kin) catch {};
+            pargv.append(g, penv) catch {};
+            for (extra_env) |e| pargv.append(g, e) catch {};
+            pargv.append(g, "bash") catch {};
+            pargv.append(g, "post.sh") catch {};
+            const pr = std.process.Child.run(.{
+                .allocator = g,
+                .argv = pargv.items,
+                .cwd = td,
+                .max_output_bytes = 64 * 1024 * 1024,
+            }) catch return "post.sh failed to spawn";
+            defer g.free(pr.stdout);
+            defer g.free(pr.stderr);
+            const plog = std.fmt.allocPrint(g, "{s}{s}", .{ pr.stdout, pr.stderr }) catch "";
+            const lp = std.fs.path.join(g, &.{ td, "post.log" }) catch "post.log";
+            std.fs.cwd().writeFile(.{ .sub_path = lp, .data = plog }) catch {};
+            const code: i64 = if (pr.term == .Exited) @intCast(pr.term.Exited) else -1;
+            if (code == 0) return null;
+            const tail_start = if (plog.len > 2000) plog.len - 2000 else 0;
+            return std.fmt.allocPrint(g, "post.sh validation failed (exit {d})\n--- post.log tail ---\n{s}", .{ code, plog[tail_start..] }) catch "post.sh validation failed";
+        }
+
+        fn stateReason(g: std.mem.Allocator, td: []const u8, name: []const u8) []const u8 {
+            const c = slurp(g, td, name);
+            const nl = std.mem.indexOfScalar(u8, c, '\n') orelse c.len;
+            return std.mem.trim(u8, c[0..nl], " \t\r");
+        }
+        fn go(g: std.mem.Allocator, td: []const u8, bn: []const u8) Result {
+            // ---- state markers: off the denominator, loudly ----
+            if (exists(g, td, "TODO")) return unscored(std.fmt.allocPrint(g, "state: TODO — {s}", .{stateReason(g, td, "TODO")}) catch "state: TODO");
+            if (exists(g, td, "SKIP")) return unscored(std.fmt.allocPrint(g, "state: SKIP — {s}", .{stateReason(g, td, "SKIP")}) catch "state: SKIP");
+            if (exists(g, td, "BROKEN")) return unscored(std.fmt.allocPrint(g, "state: BROKEN — {s}", .{stateReason(g, td, "BROKEN")}) catch "state: BROKEN");
+            if (exists(g, td, "BENCHMARK")) return unscored(std.fmt.allocPrint(g, "state: BENCHMARK — {s}", .{stateReason(g, td, "BENCHMARK")}) catch "state: BENCHMARK");
+            // Category-level state: regression_lib.sh ~605-637,699+ honors
+            // SKIP/BENCHMARK on ancestor dirs too — walk up to (not incl.)
+            // tests/regression.
+            if (std.mem.indexOf(u8, td, "/tests/regression/") != null) {
+                var anc = std.fs.path.dirname(td) orelse td;
+                while (std.mem.indexOf(u8, anc, "/tests/regression/") != null) {
+                    if (exists(g, anc, "SKIP")) return unscored(std.fmt.allocPrint(g, "state: category SKIP — {s}", .{stateReason(g, anc, "SKIP")}) catch "state: category SKIP");
+                    if (exists(g, anc, "BENCHMARK")) return unscored(std.fmt.allocPrint(g, "state: category BENCHMARK — {s}", .{stateReason(g, anc, "BENCHMARK")}) catch "state: category BENCHMARK");
+                    const parent = std.fs.path.dirname(anc) orelse break;
+                    anc = parent;
+                }
+            }
+            // ---- surfaces this slice does not score yet — unscored, never silent ----
+            // post.sh runs as a faithful `bash post.sh` in the test dir (the
+            // board's own validator). Scripts reading stage-split stderr files
+            // (backend.err/backend.out/compile_kz.err/ast.err) can't be honored —
+            // fused koruc doesn't write them — so those stay unscored.
+            const has_post = exists(g, td, "post.sh");
+            const td_abs = std.fs.cwd().realpathAlloc(g, td) catch
+                return failed("cannot resolve test dir for run phase — relative fallback would score the wrong cwd");
+            // bash ~1674 PROF_ENV: post.sh tests get a per-run profiler trace
+            // path. Bash also rm's stale traces and cp's /tmp/koru_profile.json
+            // into place (~1673/1684) — a shim for binaries built before the
+            // env read existed; every binary scored here is koruc-built fresh
+            // and honors KORU_PROFILE_PATH, so the shim is dead surface.
+            const profile_dst: ?[]const u8 = if (has_post)
+                std.fmt.allocPrint(g, "{s}/koru_profile.snapshot.json", .{td_abs}) catch
+                    return failed("oom building profile path")
+            else
+                null;
+            const profile_env: ?[]const u8 = if (profile_dst) |pd|
+                std.fmt.allocPrint(g, "KORU_PROFILE_PATH={s}", .{pd}) catch
+                    return failed("oom building profile env")
+            else
+                null;
+            var post_needs_split = false;
+            if (has_post) {
+                const psrc = slurp(g, td, "post.sh");
+                if (std.mem.indexOf(u8, psrc, "backend.err") != null or
+                    std.mem.indexOf(u8, psrc, "backend.out") != null or
+                    std.mem.indexOf(u8, psrc, "compile_kz.err") != null or
+                    std.mem.indexOf(u8, psrc, "ast.err") != null)
+                    post_needs_split = true;
+            }
+            if (post_needs_split) return unscored("post.sh reads stage-split stderr artifacts fused koruc doesn't write");
+            // expected_patterns.txt is scored below — ERE per line via grep -E,
+            // the same mechanism the bash board uses.
+            // .kjs inputs run bash's node pipeline (regression_lib.sh ~424-430)
+            // — not the zig drive. LANGUAGES itself only gates js/cs equivalence
+            // checks (KORU_CROSS_TARGETS=off by default, ~line 151); the zig
+            // path scores regardless of declared targets.
+            if (std.mem.endsWith(u8, bn, ".kjs")) return unscored("js input — node pipeline not implemented");
+
+            // ---- kind + stage from markers ----
+            var want_fail = exists(g, td, "MUST_ERROR");
+            var stage_frontend = false;
+            var stage_backend_compile = false;
+            var stage_any = false;
+            var compile_only = exists(g, td, "COMPILE_ONLY");
+            const trap = exists(g, td, "EXPECT_TRAP");
+            var asserts = std.ArrayListUnmanaged([]const u8){};
+            var not_asserts = std.ArrayListUnmanaged([]const u8){};
+            var error_ats = std.ArrayListUnmanaged([]const u8){};
+
+            if (exists(g, td, "EXPECT")) {
+                const expect_text = slurp(g, td, "EXPECT");
+                var el = std.mem.splitScalar(u8, expect_text, '\n');
+                while (el.next()) |raw| {
+                    const line = std.mem.trim(u8, raw, " \t\r");
+                    if (line.len == 0) continue;
+                    if (std.mem.eql(u8, line, "FRONTEND_COMPILE_ERROR")) {
+                        want_fail = true;
+                        stage_frontend = true;
+                    } else if (std.mem.eql(u8, line, "MUST_ERROR")) {
+                        want_fail = true;
+                        stage_any = true;
+                    } else if (std.mem.eql(u8, line, "BACKEND_COMPILE_ERROR")) {
+                        want_fail = true;
+                        stage_backend_compile = true;
+                    } else if (std.mem.eql(u8, line, "BACKEND_RUNTIME_ERROR") or
+                               std.mem.eql(u8, line, "BACKEND_EXEC_ERROR")) {
+                        // Negative-test declaration — bash never greps these as
+                        // stage gates, but they only appear on tests that must
+                        // fail; the pins (patterns/CONTAINS/expected_error.txt)
+                        // do the matching, same as MUST_ERROR.
+                        want_fail = true;
+                    } else if (std.mem.eql(u8, line, "COMPILE_ONLY")) {
+                        compile_only = true;
+                    } else if (std.mem.eql(u8, line, "EXPECT_TRAP") or std.mem.eql(u8, line, "SUCCESS") or
+                               std.mem.eql(u8, line, "FRONTEND_OK")) {
+                        // kind already implied; nothing extra to record
+                    } else if (std.mem.startsWith(u8, line, "CONTAINS ")) {
+                        asserts.append(g, line["CONTAINS ".len..]) catch {};
+                    } else if (std.mem.startsWith(u8, line, "NOT_CONTAINS ")) {
+                        not_asserts.append(g, line["NOT_CONTAINS ".len..]) catch {};
+                    } else if (std.mem.startsWith(u8, line, "STDOUT_CONTAINS:")) {
+                        asserts.append(g, line["STDOUT_CONTAINS:".len..]) catch {};
+                    } else if (std.mem.startsWith(u8, line, "ERROR_AT ")) {
+                        error_ats.append(g, line["ERROR_AT ".len..]) catch {};
+                    } else {
+                        // Bash ignores unrecognized EXPECT lines — they are not
+                        // assertions (check_expect_assertions only counts known ops).
+                    }
+                }
+            }
+            // expected_patterns.txt — ERE per non-comment line, all must match
+            // the stage's raw output (bash: grep -qE against the stage's file).
+            var patterns = std.ArrayListUnmanaged([]const u8){};
+            if (exists(g, td, "expected_patterns.txt")) {
+                var pit = std.mem.splitScalar(u8, slurp(g, td, "expected_patterns.txt"), '\n');
+                while (pit.next()) |pl| {
+                    var pt = pl;
+                    if (pt.len > 0 and pt[pt.len - 1] == '\r') pt = pt[0 .. pt.len - 1];
+                    if (pt.len == 0 or pt[0] == '#') continue;
+                    patterns.append(g, pt) catch {};
+                }
+            }
+
+            const compile_marked = exists(g, td, "MUST_COMPILE") or exists(g, td, "MUST_COMPILE_KZ") or
+                exists(g, td, "MUST_COMPILE_ZIG") or exists(g, td, "MUST_COMPILE_CS") or exists(g, td, "MUST_COMPILE_JS");
+            if (!want_fail and !compile_only and !trap and !compile_marked and !exists(g, td, "MUST_RUN") and
+                !exists(g, td, "expected.txt") and !exists(g, td, "expected_error.txt") and
+                !exists(g, td, "PARSER_TEST") and
+                patterns.items.len == 0 and asserts.items.len == 0)
+                return unscored("no expectation markers — nothing declares what this test asserts");
+
+            // ---- drive koruc ----
+            // Board tests pin diagnostics repo-root-relative (`tests/regression/…`).
+            // koruc spells the entry path verbatim, so drive it from the repo
+            // root with a repo-relative entry — artifacts still land next to
+            // the input file (verified). Non-board dirs keep cwd=test-dir.
+            var koru_cwd: []const u8 = td;
+            var koru_entry: []const u8 = bn;
+            // run_regression.sh:27-28 exports KORU_STDLIB/KORU_PATH for every
+            // board test — module resolution (std/*, ~import) depends on them.
+            var spawn_env = std.ArrayListUnmanaged([]const u8){};
+            if (std.mem.indexOf(u8, td, "/tests/regression/")) |idx| {
+                // Absolutize: KORU_STDLIB/KORU_PATH are read relative to the
+                // child's cwd (= koru_cwd), so a relative koru_cwd would
+                // double-prefix. Bash exports $PWD-absolute values. Fail loud
+                // rather than silently scoring with broken module resolution.
+                koru_cwd = std.fs.cwd().realpathAlloc(g, td[0..idx]) catch
+                    return failed("cannot resolve absolute repo root for board env");
+                koru_entry = std.fmt.allocPrint(g, "{s}/{s}", .{ td[idx + 1 ..], bn }) catch bn;
+                const stdlib_env = std.fmt.allocPrint(g, "KORU_STDLIB={s}/koru_std", .{koru_cwd}) catch
+                    return failed("oom building KORU_STDLIB");
+                const path_env = std.fmt.allocPrint(g, "KORU_PATH={s}", .{koru_cwd}) catch
+                    return failed("oom building KORU_PATH");
+                spawn_env.append(g, stdlib_env) catch return failed("oom");
+                spawn_env.append(g, path_env) catch return failed("oom");
+            }
+            var kargv = std.ArrayListUnmanaged([]const u8){};
+            if (spawn_env.items.len > 0) {
+                kargv.append(g, "env") catch {};
+                for (spawn_env.items) |e| kargv.append(g, e) catch {};
+            }
+            kargv.append(g, "koruc") catch {};
+            kargv.append(g, koru_entry) catch {};
+            if (exists(g, td, "COMPILER_FLAGS")) {
+                var fit = std.mem.tokenizeAny(u8, slurp(g, td, "COMPILER_FLAGS"), " \t\r\n");
+                while (fit.next()) |f| kargv.append(g, f) catch {};
+            }
+            // PARSER_TEST: AST validation only — regression_lib.sh ~898:
+            // `koruc --ast-json > actual.json`, nonzero exit allowed (lenient
+            // parse tests), diff -q vs expected.json. Before full compilation.
+            if (exists(g, td, "PARSER_TEST")) {
+                if (!exists(g, td, "expected.json")) return failed("PARSER_TEST requires expected.json");
+                var aargv = kargv;
+                aargv.append(g, "--ast-json") catch {};
+                const ast = std.process.Child.run(.{
+                    .allocator = g,
+                    .argv = aargv.items,
+                    .cwd = koru_cwd,
+                    .max_output_bytes = 64 * 1024 * 1024,
+                }) catch return failed("koruc --ast-json failed to spawn");
+                defer g.free(ast.stdout);
+                defer g.free(ast.stderr);
+                const ajp = std.fs.path.join(g, &.{ td, "actual.json" }) catch return failed("oom");
+                std.fs.cwd().writeFile(.{ .sub_path = ajp, .data = ast.stdout }) catch return failed("cannot write actual.json");
+                const aeg = std.fs.path.join(g, &.{ td, "ast.err" }) catch "ast.err";
+                std.fs.cwd().writeFile(.{ .sub_path = aeg, .data = ast.stderr }) catch {};
+                if (ast.stdout.len == 0) return failed("ast-gen-empty — koruc produced no AST JSON");
+                const exp_json = slurp(g, td, "expected.json");
+                if (!std.mem.eql(u8, ast.stdout, exp_json))
+                    return failed("AST mismatch — actual.json != expected.json");
+                return .{ .verdict = .passed, .msg = "" };
+            }
+            const compile = std.process.Child.run(.{
+                .allocator = g,
+                .argv = kargv.items,
+                .cwd = koru_cwd,
+                .max_output_bytes = 64 * 1024 * 1024,
+            }) catch return failed("koruc failed to spawn");
+            defer g.free(compile.stdout);
+            defer g.free(compile.stderr);
+            const compiled_ok = compile.term == .Exited and compile.term.Exited == 0;
+            const backend_reached = std.mem.indexOf(u8, compile.stdout, "backend.zig") != null or
+                std.mem.indexOf(u8, compile.stdout, "Building executable") != null;
+            const cerr = std.mem.trim(u8, compile.stderr, " \t\r\n");
+
+            if (hasLeak(compile.stderr)) return failed("memory leak during compile — the leak gate overrides the verdict");
+
+            // want_fail gates the COMPILE path only. Stage ops are documentary
+            // (bash never greps BACKEND_RUNTIME/EXEC as gates): a negative that
+            // compiles cleanly falls through to the run phase, which grades the
+            // program's own exit — 510_081 passes vacuously under bash exactly
+            // this way. Explicit compile-stage markers still demand compile
+            // failure (bash's expected-error-missing).
+            if (want_fail and (stage_frontend or stage_backend_compile) and compiled_ok)
+                return failed("expected a compile error but koruc succeeded");
+            if (want_fail and !compiled_ok) {
+                if (stage_frontend and backend_reached)
+                    return failed(std.fmt.allocPrint(g, "pinned FRONTEND_COMPILE_ERROR but failure happened at backend stage\n{s}", .{cerr}) catch "wrong failure stage");
+                if (!stage_frontend and !stage_any and !backend_reached)
+                    return failed(std.fmt.allocPrint(g, "pinned backend failure but failure happened at frontend stage\n{s}", .{cerr}) catch "wrong failure stage");
+                // regression_lib.sh ~968-1108: first pin present wins, one check
+                // decides — expected.txt exact → expected_patterns → EXPECT
+                // asserts → expected_error.txt substring → unpinned policy
+                // (error[KORU…] must be pinned; host errors pass bare).
+                var pinned = false;
+                if (exists(g, td, "expected.txt")) {
+                    pinned = true;
+                    const exp = slurp(g, td, "expected.txt");
+                    if (!outputsEqual(g, compile.stderr, exp))
+                        return failed("error output != expected.txt");
+                } else if (patterns.items.len > 0) {
+                    pinned = true;
+                    if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
+                        return failed(msg);
+                } else if (asserts.items.len > 0 or not_asserts.items.len > 0 or error_ats.items.len > 0) {
+                    pinned = true;
+                    for (asserts.items) |s| {
+                        if (std.mem.indexOf(u8, cerr, s) == null)
+                            return failed(std.fmt.allocPrint(g, "missing EXPECT CONTAINS '{s}' in compile stderr\n--- actual ---\n{s}", .{ s, cerr }) catch "missing EXPECT assertion");
+                    }
+                    for (not_asserts.items) |s| {
+                        if (std.mem.indexOf(u8, cerr, s) != null)
+                            return failed(std.fmt.allocPrint(g, "EXPECT NOT_CONTAINS '{s}' found in compile stderr\n--- actual ---\n{s}", .{ s, cerr }) catch "EXPECT NOT_CONTAINS violated");
+                    }
+                    for (error_ats.items) |spec| {
+                        if (!errorAt(cerr, spec))
+                            return failed(std.fmt.allocPrint(g, "ERROR_AT {s} — no diagnostic points there\n--- actual ---\n{s}", .{ spec, cerr }) catch "ERROR_AT not satisfied");
+                    }
+                } else if (exists(g, td, "expected_error.txt")) {
+                    pinned = true;
+                    // bash: tr -d '\n\r' then grep -qF — all newlines stripped.
+                    const raw = slurp(g, td, "expected_error.txt");
+                    var needle = std.ArrayListUnmanaged(u8){};
+                    for (raw) |ch| if (ch != '\n' and ch != '\r') needle.append(g, ch) catch {};
+                    if (needle.items.len > 0 and std.mem.indexOf(u8, cerr, needle.items) == null)
+                        return failed(std.fmt.allocPrint(g, "stderr missing expected_error.txt pin '{s}'\n--- actual ---\n{s}", .{ needle.items, cerr }) catch "missing error pin");
+                }
+                if (!pinned and std.mem.indexOf(u8, cerr, "error[KORU") != null)
+                    return failed(std.fmt.allocPrint(g, "Koru diagnostic not pinned — a bare stage marker does not say WHICH error\n--- actual ---\n{s}", .{cerr}) catch "Koru diagnostic not pinned");
+                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null, spawn_env.items)) |msg| return failed(msg);
+                return .{ .verdict = .passed, .msg = "" };
+            }
+
+            if (compile_only) {
+                if (!compiled_ok)
+                    return failed(std.fmt.allocPrint(g, "compile_only but koruc failed\n{s}", .{cerr}) catch "compile_only failed");
+                if (patternsMatch(g, td, compile.stderr, patterns)) |msg|
+                    return failed(msg);
+                if (has_post) if (runPostSh(g, td, bn, koru_cwd, null, spawn_env.items)) |msg| return failed(msg);
+                return .{ .verdict = .passed, .msg = "" };
+            }
+
+            // ---- run kinds: watchdog / trap / plain run ----
+            if (!compiled_ok)
+                return failed(std.fmt.allocPrint(g, "compile error:\n{s}", .{cerr}) catch "compile error");
+
+            // Program argv: env-prefix (board exports) + sh -c 'exec "$@" 2>&1'
+            // + ./a.out + ARGS file. The 2>&1 wrap is load-bearing: bash's
+            // `> actual.txt 2>&1` interleaves streams temporally on one fd;
+            // concatenating captured pipes would reorder mixed-stream output
+            // (020_064 writes "5" to stderr, "51/201" to stdout).
+            var pargv = std.ArrayListUnmanaged([]const u8){};
+            if (spawn_env.items.len > 0 or profile_env != null) {
+                pargv.append(g, "env") catch {};
+                for (spawn_env.items) |e| pargv.append(g, e) catch {};
+                if (profile_env) |pe| pargv.append(g, pe) catch {};
+            }
+            pargv.append(g, "sh") catch {};
+            pargv.append(g, "-c") catch {};
+            pargv.append(g, "exec \"$@\" 2>&1") catch {};
+            pargv.append(g, "sh") catch {};
+            // cwd is the repo root (bash runs "$test_dir/output" from $PWD),
+            // so the program path must be absolute.
+            const prog_path = std.fmt.allocPrint(g, "{s}/a.out", .{td_abs}) catch
+                return failed("oom building program path");
+            pargv.append(g, prog_path) catch {};
+            if (exists(g, td, "ARGS")) {
+                const ac = slurp(g, td, "ARGS");
+                if (ac.len > 0) {
+                    var ait = std.mem.splitScalar(u8, ac, '\n');
+                    while (ait.next()) |al| {
+                        var arg = al;
+                        if (arg.len > 0 and arg[arg.len - 1] == '\r') arg = arg[0 .. arg.len - 1];
+                        pargv.append(g, arg) catch {};
+                    }
+                    // A trailing newline yields a phantom final "" — bash's
+                    // read-loop never produces it.
+                    if (ac[ac.len - 1] == '\n' and pargv.items.len > 1)
+                        pargv.items = pargv.items[0 .. pargv.items.len - 1];
+                }
+            }
+            const stdin_data: ?[]const u8 = if (exists(g, td, "STDIN")) slurp(g, td, "STDIN") else null;
+            const expect_timeout = exists(g, td, "EXPECT_TIMEOUT");
+            var timeout_s: i64 = if (expect_timeout) 5 else 30;
+            const env_name = if (expect_timeout) "SELFTEST_TIMEOUT" else "REGRESSION_TEST_TIMEOUT";
+            if (std.posix.getenv(env_name)) |ev| timeout_s = std.fmt.parseInt(i64, ev, 10) catch timeout_s;
+            // cwd = repo root for board dirs (koru_cwd), test dir otherwise —
+            // bash invokes "$test_dir/output" from $PWD with no cd.
+            const ran = runTimed(g, pargv.items, koru_cwd, stdin_data, timeout_s * 1000);
+            if (ran.spawn_err != null) return failed("built binary failed to spawn");
+
+            // The board's actual.txt is `> actual.txt 2>&1` — stdout+stderr
+            // combined is the golden/assertion/leak target, not stdout alone.
+            const combined = std.fmt.allocPrint(g, "{s}{s}", .{ ran.stdout, ran.stderr }) catch ran.stdout;
+
+            if (expect_timeout) {
+                if (!ran.timed_out)
+                    return failed("EXPECT_TIMEOUT but the binary finished — the timeout net would not catch a hang");
+                return .{ .verdict = .passed, .msg = "" };
+            }
+            if (ran.timed_out)
+                return failed(std.fmt.allocPrint(g, "runtime: timed out after {d}s", .{timeout_s}) catch "runtime: timed out");
+            if (trap) {
+                if (ran.exited_zero) return failed("EXPECT_TRAP but the program exited 0");
+                if (hasLeak(combined)) return failed("trap fired but memory leaked — the leak gate overrides the verdict");
+                return .{ .verdict = .passed, .msg = "" };
+            }
+            if (!ran.exited_zero) {
+                const rdiag = std.mem.trim(u8, ran.stderr, " \t\r\n");
+                if (rdiag.len == 0) return failed("runtime: nonzero exit (no stderr)");
+                return failed(std.fmt.allocPrint(g, "runtime: nonzero exit\n{s}", .{rdiag}) catch "runtime: nonzero exit");
+            }
+            if (hasLeak(combined))
+                return failed(std.fmt.allocPrint(g, "exit 0 but memory leaked\n{s}", .{std.mem.trim(u8, combined, " \t\r\n")}) catch "memory leaked");
+
+            if (exists(g, td, "expected.txt")) {
+                const exp = slurp(g, td, "expected.txt");
+                if (!outputsEqual(g, combined, exp))
+                    return failed("program output != expected.txt");
+            }
+            if (patternsMatch(g, td, combined, patterns)) |msg|
+                return failed(msg);
+            for (asserts.items) |s| {
+                if (std.mem.indexOf(u8, combined, s) == null)
+                    return failed(std.fmt.allocPrint(g, "missing EXPECT CONTAINS '{s}' in program output\n--- stdout ---\n{s}\n--- stderr ---\n{s}", .{ s, std.mem.trim(u8, ran.stdout, " \t\r\n"), std.mem.trim(u8, ran.stderr, " \t\r\n") }) catch "missing EXPECT assertion");
+            }
+            for (not_asserts.items) |s| {
+                if (std.mem.indexOf(u8, combined, s) != null)
+                    return failed(std.fmt.allocPrint(g, "EXPECT NOT_CONTAINS '{s}' found in program output", .{s}) catch "EXPECT NOT_CONTAINS violated");
+            }
+            if (has_post) if (runPostSh(g, td, bn, koru_cwd, combined, spawn_env.items)) |msg| return failed(msg);
+            return .{ .verdict = .passed, .msg = "" };
+        }
+    };
+
+    const marker_names = [_][]const u8{ "MUST_RUN", "MUST_ERROR", "MUST_COMPILE", "MUST_COMPILE_KZ", "MUST_COMPILE_ZIG", "MUST_COMPILE_CS", "MUST_COMPILE_JS", "EXPECT", "EXPECT_TRAP", "EXPECT_TIMEOUT", "COMPILE_ONLY", "expected.txt", "expected_error.txt", "expected_patterns.txt", "expected.json", "PARSER_TEST", "post.sh", "STDIN", "RUN_ARGS", "ARGS", "COMPILER_FLAGS", "LANGUAGES", "TODO", "SKIP", "BROKEN", "BENCHMARK", "PRIORITY" };
+    var is_marker_dir = false;
+    for (marker_names) |mn| {
+        const mp = std.fs.path.join(allocator, &.{ dir, mn }) catch continue;
+        std.fs.cwd().access(mp, .{}) catch continue;
+        is_marker_dir = true;
+        break;
+    }
+    if (is_marker_dir) {
+        const r = DirScore.go(allocator, dir, base);
+        switch (r.verdict) {
+            .passed => return .{ .passed = .{} },
+            .unscored => return .{ .unscored = r.msg },
+            .failed => return .{ .failed = r.msg },
+        }
+    }
+
     // ---- expectations arrive through TWO ADJACENT intakes, one vocabulary.
     // (1) the //~ comment directives (ruled surface, Lars 2026-07-17) and
     // (2) the declared norun markers, collected from the test's own AST
