@@ -376,18 +376,16 @@ fn fuzzyFix(allocator: std.mem.Allocator, json: []const u8, dict: []const u8, wo
                 var ti: usize = 0;
                 while (ti < nl) : (ti += 1) {
                     const d = lev(word, lterm[ti][0..llen[ti]], dpbuf);
-                    if (d < bestd) {
+                    const thresh: usize = if (llen[ti] <= 4) 1 else 2;
+                    if (d > 0 and d <= thresh and d < bestd) {
                         bestd = d;
                         best = ti;
                     }
                 }
                 if (best) |bi| {
-                    const thresh: usize = if (llen[bi] <= 4) 1 else 2;
-                    if (bestd > 0 and bestd <= thresh) {
-                        emit = olen[bi];
-                        pick = bi;
-                        any = true;
-                    }
+                    emit = olen[bi];
+                    pick = bi;
+                    any = true;
                 }
             }
         }
