@@ -1,0 +1,577 @@
+// @korulang/stt — on-device speech transcription, two engines behind one
+// phantom obligation: Cactus Whistle (libneedle.dylib, CPU) and Cohere
+// Transcribe 2 Nano (libcohere.dylib, hand-written Metal, GPU).
+//
+//   stt:load(whistle: "whistle.cact", cohere: "~/.cache/cohere-metal/nano")
+//   | ready eng |> stt:transcribe(eng, "both", pcm, language: "en")
+//       | ok json |> ... |> stt:unload(eng)
+//       | err e |> ... |> stt:unload(eng)
+//   | err e |> ...
+//
+// `engine` selects per call (read it from a config file for live switching):
+//   "whistle" | "nano" | "both"   — "both" runs both, pastes Nano's text as
+//   "text" and carries Whistle's under "whistle_text" for side-by-side logs.
+//   Any of them accepts a "-verbatim" suffix (Nano only; Whistle has no
+//   clean/verbatim split — its transcript is already verbatim).
+//
+// Results are JSON in the caller's out-buffer, same contract as needle:
+//   {"text","language","ttft_ms","decode_tps"} for whistle;
+//   {"engine","mode","text","total_ms"} for nano; both-mode merges them.
+// Field extraction belongs to the caller (koru/yyjson or std/json).
+//
+// PCM is 16kHz mono little-endian f32 for both engines.
+// keywords biases Whistle only — Nano has no biasing surface; the arg is
+// accepted and ignored on that path.
+
+~import std/build
+
+~std/build:requires {
+    exe.addLibraryPath(.{ .cwd_relative = "/Users/larsde/.local/lib" });
+    exe.addRPath(.{ .cwd_relative = "/Users/larsde/.local/lib" });
+    exe.linkSystemLibrary("needle");
+    exe.linkSystemLibrary("cohere");
+    exe.linkLibC();
+}
+
+const std = @import("std");
+
+extern fn needle_load(data: ?*const anyopaque, len: u64) c_int;
+extern fn needle_transcribe(samples: [*]const f32, count: c_int, language: ?[*:0]const u8, keywords: ?[*:0]const u8, word_timestamps: c_int, out: [*]u8, out_cap: c_int) c_int;
+extern fn needle_last_error() [*:0]const u8;
+extern fn needle_reset() void;
+extern fn cohere_init(folder: ?[*:0]const u8) c_int;
+extern fn cohere_transcribe(samples: [*]const f32, count: c_int, mode: c_int, out: [*]u8, out_cap: c_int) c_int;
+extern fn cohere_last_error() [*:0]const u8;
+extern fn cohere_shutdown() void;
+
+// The loaded engines. `weights`/`words` stay referenced for the token's
+// life — the dylibs give no indication they copy, so freeing early is an
+// assumption nobody should make. `words` is /usr/share/dict/words folded to
+// lowercase, sorted, newline-joined — the common-word guard for fuzzy dict
+// matching (without it "devil" would "correct" to "Devin").
+pub const Engines = struct {
+    weights: []const u8,
+    words: []const u8,
+};
+
+const SAMPLE_RATE = 16000;
+const OUT_BYTES_PER_SECOND = 4096;
+
+fn needleErr() []const u8 {
+    const msg = std.mem.span(needle_last_error());
+    return if (msg.len > 0) msg else "stt: whistle engine error (no message)";
+}
+
+fn cohereErr() []const u8 {
+    const msg = std.mem.span(cohere_last_error());
+    return if (msg.len > 0) msg else "stt: cohere engine error (no message)";
+}
+
+fn langPtr(language: []const u8, buf: *[8]u8) ?[*:0]const u8 {
+    if (language.len == 0 or language.len >= buf.len) return null;
+    @memcpy(buf[0..language.len], language);
+    buf[language.len] = 0;
+    return @ptrCast(buf);
+}
+
+fn kwPtr(allocator: std.mem.Allocator, keywords: ?[]const u8) ?[:0]u8 {
+    const kw = keywords orelse return null;
+    if (kw.len == 0) return null;
+    const buf = allocator.allocSentinel(u8, kw.len, 0) catch return null;
+    @memcpy(buf[0..kw.len], kw);
+    return buf;
+}
+
+// Byte range [s, e) of the raw (still-escaped) contents of the first "text"
+// string field in a flat engine JSON object.
+fn jsonTextSpan(json: []const u8) ?struct { s: usize, e: usize } {
+    const key = std.mem.indexOf(u8, json, "\"text\"") orelse return null;
+    var i = key + 6;
+    while (i < json.len and (json[i] == ' ' or json[i] == '\t' or json[i] == '\n' or json[i] == '\r')) i += 1;
+    if (i >= json.len or json[i] != ':') return null;
+    i += 1;
+    while (i < json.len and (json[i] == ' ' or json[i] == '\t' or json[i] == '\n' or json[i] == '\r')) i += 1;
+    if (i >= json.len or json[i] != '"') return null;
+    i += 1;
+    const s = i;
+    while (i < json.len) {
+        if (json[i] == '\\') {
+            i += 2;
+            continue;
+        }
+        if (json[i] == '"') return .{ .s = s, .e = i };
+        i += 1;
+    }
+    return null;
+}
+
+// Extract the raw (still-escaped) contents of the "text" string field. Returning
+// the raw slice means re-emitting it inside a larger JSON document needs no
+// unescape/re-escape round trip.
+fn jsonTextRaw(json: []const u8) ?[]const u8 {
+    const span = jsonTextSpan(json) orelse return null;
+    return json[span.s..span.e];
+}
+
+fn isAlnum(b: u8) bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9');
+}
+
+fn asciiLower(b: u8) u8 {
+    return if (b >= 'A' and b <= 'Z') b + 32 else b;
+}
+
+// First term (list is longest-first) matching at `scan` inside `inner`, with
+// alphanumeric boundaries on both sides. Case-insensitive ASCII — UTF-8 safe
+// because term bytes are ASCII and continuation bytes never compare equal.
+fn matchTerm(inner: []const u8, scan: usize, terms: []const []const u8) ?usize {
+    var ti: usize = 0;
+    while (ti < terms.len) : (ti += 1) {
+        const term = terms[ti];
+        if (scan + term.len > inner.len) continue;
+        if (scan > 0 and isAlnum(inner[scan - 1])) continue;
+        if (scan + term.len < inner.len and isAlnum(inner[scan + term.len])) continue;
+        var k: usize = 0;
+        var eq = true;
+        while (k < term.len) : (k += 1) {
+            if (asciiLower(inner[scan + k]) != asciiLower(term[k])) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return ti;
+    }
+    return null;
+}
+
+// Substitute dict terms inside the "text" field of an engine JSON doc,
+// preserving every other byte (and all JSON escaping). Returns an owned copy
+// either way — the no-dict path is a plain dupe.
+fn applyDict(allocator: std.mem.Allocator, json: []const u8, dict: ?[]const u8) []u8 {
+    const d = dict orelse return allocator.dupe(u8, json) catch @panic("stt: OOM");
+    if (d.len == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
+    const span = jsonTextSpan(json) orelse return allocator.dupe(u8, json) catch @panic("stt: OOM");
+    const inner = json[span.s..span.e];
+
+    var terms_buf: [64][]const u8 = undefined;
+    var nterms: usize = 0;
+    var it = std.mem.splitScalar(u8, d, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or nterms >= terms_buf.len) continue;
+        terms_buf[nterms] = line;
+        nterms += 1;
+    }
+    if (nterms == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
+    const terms = terms_buf[0..nterms];
+    // longest-first so multi-word entries win over their prefixes
+    var i: usize = 0;
+    while (i < nterms) : (i += 1) {
+        var j = i + 1;
+        while (j < nterms) : (j += 1) {
+            if (terms[j].len > terms[i].len) {
+                const t = terms[i];
+                terms[i] = terms[j];
+                terms[j] = t;
+            }
+        }
+    }
+
+    // pass 1: measure the substituted inner length — a case-only fix keeps
+    // the length, so "changed" is tracked by match, not by size
+    var scan: usize = 0;
+    var inner_new: usize = 0;
+    var any = false;
+    while (scan < inner.len) {
+        if (matchTerm(inner, scan, terms)) |ti| {
+            any = true;
+            inner_new += terms[ti].len;
+            scan += terms[ti].len;
+        } else {
+            inner_new += 1;
+            scan += 1;
+        }
+    }
+    if (!any) return allocator.dupe(u8, json) catch @panic("stt: OOM");
+
+    const total = span.s + inner_new + (json.len - span.e);
+    const j = allocator.alloc(u8, total) catch @panic("stt: OOM");
+    @memcpy(j[0..span.s], json[0..span.s]);
+    var w: usize = span.s;
+    scan = 0;
+    while (scan < inner.len) {
+        if (matchTerm(inner, scan, terms)) |ti| {
+            const term = terms[ti];
+            @memcpy(j[w..w + term.len], term);
+            w += term.len;
+            scan += term.len;
+        } else {
+            j[w] = inner[scan];
+            w += 1;
+            scan += 1;
+        }
+    }
+    @memcpy(j[w..][0 .. json.len - span.e], json[span.e..]);
+    return j;
+}
+
+fn parseTerms(dict: []const u8, buf: *[64][]const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, dict, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or n >= buf.len) continue;
+        buf[n] = line;
+        n += 1;
+    }
+    return n;
+}
+
+// Lowercased, byte-sorted copy of /usr/share/dict/words as one '\n'-joined
+// blob — binary-searchable membership for the fuzzy pass's common-word guard.
+fn loadWords(allocator: std.mem.Allocator) ?[]u8 {
+    const raw = std.fs.cwd().readFileAlloc(allocator, "/usr/share/dict/words", 64 * 1024 * 1024) catch return null;
+    defer allocator.free(raw);
+    for (raw) |*b| b.* = asciiLower(b.*);
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    var count: usize = 0;
+    while (lines.next()) |_| count += 1;
+    const arr = allocator.alloc([]const u8, count) catch return null;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        arr[n] = line;
+        n += 1;
+    }
+    const items = arr[0..n];
+    std.sort.pdq([]const u8, items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    var total: usize = 0;
+    for (items) |line| total += line.len + 1;
+    const blob = allocator.alloc(u8, total) catch {
+        allocator.free(arr);
+        return null;
+    };
+    var o: usize = 0;
+    for (items) |line| {
+        @memcpy(blob[o..o + line.len], line);
+        o += line.len;
+        blob[o] = '\n';
+        o += 1;
+    }
+    allocator.free(arr);
+    return blob;
+}
+
+// Membership in the sorted lowercase words blob.
+fn wordsHas(blob: []const u8, word: []const u8) bool {
+    var lo: usize = 0;
+    var hi: usize = blob.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        var ls = mid;
+        while (ls > 0 and blob[ls - 1] != '\n') ls -= 1;
+        const le = std.mem.indexOfScalarPos(u8, blob, ls, '\n') orelse blob.len;
+        const line = blob[ls..le];
+        const c = std.mem.order(u8, line, word);
+        if (c == .eq) return true;
+        if (c == .lt) lo = le + 1 else hi = ls;
+    }
+    return false;
+}
+
+// Levenshtein distance, case-folded inputs assumed. buf needs 2*(b.len+1)
+// usize slots — two rows swapped per character of `a`.
+fn lev(a: []const u8, b: []const u8, buf: []usize) usize {
+    const n = b.len + 1;
+    var prev: []usize = buf[0..n];
+    var cur: []usize = buf[n .. 2 * n];
+    for (0..n) |k| prev[k] = k;
+    for (a, 0..) |ca, i| {
+        cur[0] = i + 1;
+        for (b, 0..) |cb, j| {
+            const cost: usize = if (ca == cb) 0 else 1;
+            cur[j + 1] = @min(@min(prev[j + 1] + 1, cur[j] + 1), prev[j] + cost);
+        }
+        const tmp = prev;
+        prev = cur;
+        cur = tmp;
+    }
+    return prev[b.len];
+}
+
+fn isWordByte(b: u8) bool {
+    return isAlnum(b) or b >= 0x80;
+}
+
+// Fuzzy dict pass: for every word-run in the "text" field that is NOT a
+// common English word, find the closest single-word dict term by
+// Levenshtein distance and substitute the dict's canonical casing when the
+// distance is within threshold (<=1 for terms of 4 chars or fewer, <=2
+// otherwise). This is what catches "Coise" -> "KOICE" — edit distance 2,
+// invisible to the exact pass. Multi-word dict entries are exact-pass only.
+fn fuzzyFix(allocator: std.mem.Allocator, json: []const u8, dict: []const u8, words: []const u8) []u8 {
+    const span = jsonTextSpan(json) orelse return allocator.dupe(u8, json) catch @panic("stt: OOM");
+    const inner = json[span.s..span.e];
+
+    var tbuf: [64][]const u8 = undefined;
+    const nterms = parseTerms(dict, &tbuf);
+    if (nterms == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
+
+    // lowercase single-word terms for distance; keep originals for emit
+    var lterm: [64][64]u8 = undefined;
+    var llen: [64]usize = undefined;
+    var oterm: [64][]const u8 = undefined;
+    var olen: [64]usize = undefined;
+    var nl: usize = 0;
+    var maxTerm: usize = 0;
+    for (tbuf[0..nterms]) |t| {
+        if (nl >= 64) break;
+        if (std.mem.indexOfAny(u8, t, " \t") != null) continue;
+        if (t.len == 0 or t.len > 63) continue;
+        var k: usize = 0;
+        while (k < t.len) : (k += 1) lterm[nl][k] = asciiLower(t[k]);
+        llen[nl] = t.len;
+        oterm[nl] = t;
+        olen[nl] = t.len;
+        if (t.len > maxTerm) maxTerm = t.len;
+        nl += 1;
+    }
+    if (nl == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
+
+    const dpbuf = allocator.alloc(usize, 2 * (maxTerm + 1)) catch @panic("stt: OOM");
+    defer allocator.free(dpbuf);
+
+    const MAX_RUNS = 512;
+    var wterm: [MAX_RUNS]?usize = undefined;
+    var nw: usize = 0;
+    var overflow = false;
+    var newInner: usize = 0;
+    var any = false;
+
+    var i: usize = 0;
+    while (i < inner.len) {
+        if (!isWordByte(inner[i])) {
+            newInner += 1;
+            i += 1;
+            continue;
+        }
+        const ws = i;
+        while (i < inner.len and isWordByte(inner[i])) i += 1;
+        const wl = i - ws;
+        var emit: usize = wl;
+        var pick: ?usize = null;
+        if (wl >= 3 and wl <= 255 and nw < MAX_RUNS) {
+            var wbuf: [256]u8 = undefined;
+            var k: usize = 0;
+            while (k < wl) : (k += 1) wbuf[k] = asciiLower(inner[ws + k]);
+            const word = wbuf[0..wl];
+            if (!wordsHas(words, word)) {
+                var best: ?usize = null;
+                var bestd: usize = std.math.maxInt(usize);
+                var ti: usize = 0;
+                while (ti < nl) : (ti += 1) {
+                    const d = lev(word, lterm[ti][0..llen[ti]], dpbuf);
+                    if (d < bestd) {
+                        bestd = d;
+                        best = ti;
+                    }
+                }
+                if (best) |bi| {
+                    const thresh: usize = if (llen[bi] <= 4) 1 else 2;
+                    if (bestd > 0 and bestd <= thresh) {
+                        emit = olen[bi];
+                        pick = bi;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if (nw >= MAX_RUNS) overflow = true;
+        if (nw < MAX_RUNS) {
+            wterm[nw] = pick;
+            nw += 1;
+        }
+        newInner += emit;
+    }
+    if (overflow or !any) return allocator.dupe(u8, json) catch @panic("stt: OOM");
+
+    const total = span.s + newInner + (json.len - span.e);
+    const j = allocator.alloc(u8, total) catch @panic("stt: OOM");
+    @memcpy(j[0..span.s], json[0..span.s]);
+    var w: usize = span.s;
+    var r: usize = 0;
+    i = 0;
+    while (i < inner.len) {
+        if (!isWordByte(inner[i])) {
+            j[w] = inner[i];
+            w += 1;
+            i += 1;
+            continue;
+        }
+        const ws2 = i;
+        while (i < inner.len and isWordByte(inner[i])) i += 1;
+        const wl2 = i - ws2;
+        if (wterm[r]) |ti| {
+            const t = oterm[ti];
+            @memcpy(j[w..w + t.len], t);
+            w += t.len;
+        } else {
+            @memcpy(j[w..w + wl2], inner[ws2..i]);
+            w += wl2;
+        }
+        r += 1;
+    }
+    @memcpy(j[w..][0 .. json.len - span.e], json[span.e..]);
+    return j;
+}
+
+// Exact pass then fuzzy pass; intermediate buffer freed.
+fn finishJson(allocator: std.mem.Allocator, json: []const u8, dict: ?[]const u8, words: []const u8) []u8 {
+    const j1 = applyDict(allocator, json, dict);
+    const d = dict orelse return j1;
+    if (d.len == 0) return j1;
+    const j2 = fuzzyFix(allocator, j1, d, words);
+    allocator.free(j1);
+    return j2;
+}
+
+fn usedLen(buf: []const u8) usize {
+    return std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+}
+
+// ============================================================================
+// Lifecycle
+// ============================================================================
+
+// Load both engines — mints the token. `whistle` is the .cact weights path,
+// `cohere` the exported nano folder (~/.cache/cohere-metal/nano). Either
+// failure discharges whatever already loaded and returns err.
+~pub tor load { whistle: string, cohere: string }
+| ready *Engines<ready!>
+| err string
+
+~proc load|zig {
+    const words = loadWords(koru_allocator()) orelse
+        return .{ .err = "stt: cannot load /usr/share/dict/words" };
+    const wdata = std.fs.cwd().readFileAlloc(koru_allocator(), whistle, 256 * 1024 * 1024) catch {
+        koru_allocator().free(words);
+        return .{ .err = "stt: cannot read whistle weights file" };
+    };
+    if (needle_load(wdata.ptr, wdata.len) < 0) {
+        koru_allocator().free(wdata);
+        koru_allocator().free(words);
+        return .{ .err = needleErr() };
+    }
+    const cbuf = koru_allocator().allocSentinel(u8, cohere.len, 0) catch @panic("stt: OOM");
+    defer koru_allocator().free(cbuf);
+    @memcpy(cbuf[0..cohere.len], cohere);
+    const cpath: ?[*:0]const u8 = @ptrCast(cbuf[0..cohere.len :0].ptr);
+    if (cohere_init(cpath) < 0) {
+        needle_reset();
+        koru_allocator().free(wdata);
+        koru_allocator().free(words);
+        return .{ .err = cohereErr() };
+    }
+    const eng = std.heap.page_allocator.create(Engines) catch @panic("stt: OOM");
+    eng.* = .{ .weights = wdata, .words = words };
+    return .{ .ready = eng };
+}
+
+// Discharge the engine token — resets both dylibs' state.
+~pub tor unload { eng: *Engines<!ready> }
+~proc unload|zig {
+    needle_reset();
+    cohere_shutdown();
+    koru_allocator().free(eng.weights);
+    koru_allocator().free(eng.words);
+    std.heap.page_allocator.destroy(eng);
+}
+
+// ============================================================================
+// Transcription
+// ============================================================================
+
+// Transcribe a whole clip: `pcm` is 16kHz mono f32le bytes, `engine` is
+// "whistle" | "nano" | "both" with an optional "-verbatim" suffix (nano only).
+// `language`/`keywords` apply to whistle; nano is English-clean/verbatim only
+// today and ignores both. `dict` is a newline-separated term list applied as
+// a case-insensitive substitution pass over the result "text" field — the
+// deterministic stand-in for keyword biasing on engines that lack it.
+~pub tor transcribe { eng: *Engines<ready>, engine: string<*>, pcm: string<*>, language: string, keywords: ?string<*>, dict: ?string<*> }
+| ok string<std/io:allocated!>
+| err string
+
+~proc transcribe|zig {
+    const n = pcm.len / @sizeOf(f32);
+    if (n == 0) return .{ .err = "stt: empty pcm" };
+    const samples = koru_allocator().alloc(f32, n) catch @panic("stt: OOM");
+    defer koru_allocator().free(samples);
+    @memcpy(std.mem.sliceAsBytes(samples), pcm[0 .. n * @sizeOf(f32)]);
+    var lbuf: [8]u8 = undefined;
+    const out_cap = n / SAMPLE_RATE * OUT_BYTES_PER_SECOND * 2 + OUT_BYTES_PER_SECOND;
+    const out = koru_allocator().alloc(u8, out_cap) catch @panic("stt: OOM");
+    defer koru_allocator().free(out);
+    const kwalloc = koru_allocator();
+    const kw = kwPtr(kwalloc, keywords);
+    defer if (kw) |k| kwalloc.free(k);
+    const kwarg: ?[*:0]const u8 = if (kw) |k| k.ptr else null;
+
+    var base = std.mem.trim(u8, engine, " \t\r\n");
+    var cmode: c_int = 0;
+    if (std.mem.endsWith(u8, base, "-verbatim")) {
+        cmode = 1;
+        base = std.mem.trim(u8, base[0 .. base.len - "-verbatim".len], " \t\r\n");
+    }
+
+    const isWhistle = std.mem.eql(u8, base, "whistle") or std.mem.eql(u8, base, "needle");
+    const isNano = std.mem.eql(u8, base, "nano") or std.mem.eql(u8, base, "cohere");
+    const isBoth = std.mem.eql(u8, base, "both");
+    if (!isWhistle and !isNano and !isBoth) {
+        return .{ .err = "stt: unknown engine (want whistle|nano|both)" };
+    }
+
+    if (isWhistle) {
+        const rc = needle_transcribe(samples.ptr, @intCast(n), langPtr(language, &lbuf), kwarg, 0, out.ptr, @intCast(out_cap));
+        if (rc < 0) return .{ .err = needleErr() };
+        return .{ .ok = finishJson(koru_allocator(), out[0..usedLen(out)], dict, eng.words) };
+    }
+    if (isNano) {
+        const rc = cohere_transcribe(samples.ptr, @intCast(n), cmode, out.ptr, @intCast(out_cap));
+        if (rc < 0) return .{ .err = cohereErr() };
+        return .{ .ok = finishJson(koru_allocator(), out[0..usedLen(out)], dict, eng.words) };
+    }
+
+    // both: nano is the primary ("text" — what gets pasted), whistle rides
+    // along as "whistle_text" so one log line carries the side-by-side.
+    const out_w = koru_allocator().alloc(u8, out_cap) catch @panic("stt: OOM");
+    defer koru_allocator().free(out_w);
+    if (cohere_transcribe(samples.ptr, @intCast(n), cmode, out.ptr, @intCast(out_cap)) < 0) {
+        return .{ .err = cohereErr() };
+    }
+    if (needle_transcribe(samples.ptr, @intCast(n), langPtr(language, &lbuf), kwarg, 0, out_w.ptr, @intCast(out_cap)) < 0) {
+        return .{ .err = needleErr() };
+    }
+    const n_text = jsonTextRaw(out[0..usedLen(out)]) orelse "";
+    const w_text = jsonTextRaw(out_w[0..usedLen(out_w)]) orelse "";
+    const modeStr = if (cmode == 1) "verbatim" else "clean";
+    const parts = [_][]const u8{
+        "{\"engine\":\"both\",\"mode\":\"", modeStr, "\",\"text\":\"", n_text,
+        "\",\"whistle_text\":\"", w_text, "\"}",
+    };
+    var total: usize = 0;
+    for (parts) |p| total += p.len;
+    const j = koru_allocator().alloc(u8, total) catch @panic("stt: OOM");
+    var o: usize = 0;
+    for (parts) |p| {
+        @memcpy(j[o..o + p.len], p);
+        o += p.len;
+    }
+    const fixed = finishJson(koru_allocator(), j, dict, eng.words);
+    koru_allocator().free(j);
+    return .{ .ok = fixed };
+}

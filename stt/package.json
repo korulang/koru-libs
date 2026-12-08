@@ -1,0 +1,27 @@
+{
+  "name": "@korulang/stt",
+  "version": "0.0.1",
+  "description": "On-device speech transcription behind one phantom obligation: Cactus Whistle (libneedle) and Cohere Transcribe 2 Nano (libcohere, Metal)",
+  "keywords": ["koru", "korulang", "stt", "speech", "transcription", "whistle", "cohere", "phantom-types"],
+  "author": "Koru Contributors",
+  "license": "MIT",
+  "homepage": "https://korulang.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/korulang/koru",
+    "directory": "libs/stt"
+  },
+  "bugs": {
+    "url": "https://github.com/korulang/koru/issues"
+  },
+  "files": [
+    "index.kz",
+    "README.md"
+  ],
+  "koru": {
+    "entry": "index.kz",
+    "requires": {
+      "system": ["needle", "cohere"]
+    }
+  }
+}

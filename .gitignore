@@ -82,3 +82,4 @@ unikraft/console/tests/.config.*
 
 # Test scratch output
 pg/tests/*.out
+.build/
