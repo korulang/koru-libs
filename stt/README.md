@@ -32,6 +32,14 @@ libs/stt:load(whistle: "whistle.cact", cohere: "~/.cache/cohere-metal/nano")
 - `pcm` is raw 16kHz mono little-endian f32 for both. `language` and
   `keywords` apply to whistle only; nano ignores them today.
 
+- `dict` is a newline-separated user lexicon applied as deterministic
+  post-correction to both engines. Plain lines are canonical-only;
+  `Canonical | alias, alias` maps exact mishearings to canonical casing, and
+  `#` starts a comment. Before whistle keyword biasing, the same lexicon is
+  normalized so canonicals and aliases reach needle as individual terms — the
+  raw `|` syntax never does. Nano has no engine-native biasing surface, so the
+  shared correction pass is its lexicon mechanism.
+
 ## Native libraries
 
 `~/.local/lib/libneedle.dylib` (Cactus) and `~/.local/lib/libcohere.dylib`

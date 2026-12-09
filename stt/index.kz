@@ -74,11 +74,93 @@ fn langPtr(language: []const u8, buf: *[8]u8) ?[*:0]const u8 {
     return @ptrCast(buf);
 }
 
+const MAX_DICT_TERMS = 64;
+const MAX_DICT_ALIASES = 16;
+
+const DictTerm = struct {
+    canonical: []const u8,
+    aliases: [MAX_DICT_ALIASES][]const u8,
+    alias_count: usize,
+};
+
+const DictMatch = struct {
+    term: usize,
+    matched_len: usize,
+};
+
+fn dictLine(raw: []const u8) []const u8 {
+    const no_comment = if (std.mem.indexOfScalar(u8, raw, '#')) |cut| raw[0..cut] else raw;
+    return std.mem.trim(u8, no_comment, " \t\r");
+}
+
+// Parse the human-simple dictionary format. A plain line is canonical-only;
+// `Canonical | alias, alias` declares exact mishearings that correction maps
+// to Canonical. `#` starts a comment. Slices borrow the caller's dictionary.
+fn parseDictTerms(dict: []const u8, buf: *[MAX_DICT_TERMS]DictTerm) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, dict, '\n');
+    while (it.next()) |raw_line| {
+        const line = dictLine(raw_line);
+        if (line.len == 0 or n >= buf.len) continue;
+        var term = DictTerm{
+            .canonical = "",
+            .aliases = undefined,
+            .alias_count = 0,
+        };
+        if (std.mem.indexOfScalar(u8, line, '|')) |bar| {
+            term.canonical = std.mem.trim(u8, line[0..bar], " \t\r");
+            var aliases = std.mem.splitScalar(u8, line[bar + 1 ..], ',');
+            while (aliases.next()) |raw_alias| {
+                const alias = std.mem.trim(u8, raw_alias, " \t\r");
+                if (alias.len == 0 or term.alias_count >= MAX_DICT_ALIASES) continue;
+                term.aliases[term.alias_count] = alias;
+                term.alias_count += 1;
+            }
+        } else {
+            term.canonical = line;
+        }
+        if (term.canonical.len == 0) continue;
+        buf[n] = term;
+        n += 1;
+    }
+    return n;
+}
+
+// Engine biasing receives canonical forms and aliases as individual newline-
+// separated terms. Raw alias syntax never reaches needle as one bogus phrase.
+fn normalizedBias(allocator: std.mem.Allocator, keywords: ?[]const u8) ?[]u8 {
+    const dict = keywords orelse return null;
+    if (dict.len == 0) return null;
+    var terms_buf: [MAX_DICT_TERMS]DictTerm = undefined;
+    const terms = terms_buf[0..parseDictTerms(dict, &terms_buf)];
+    if (terms.len == 0) return null;
+    var total: usize = 0;
+    for (terms) |t| {
+        total += t.canonical.len + 1;
+        for (t.aliases[0..t.alias_count]) |a| total += a.len + 1;
+    }
+    const out = allocator.alloc(u8, total) catch return null;
+    var o: usize = 0;
+    for (terms) |t| {
+        @memcpy(out[o..o + t.canonical.len], t.canonical);
+        o += t.canonical.len;
+        out[o] = '\n';
+        o += 1;
+        for (t.aliases[0..t.alias_count]) |a| {
+            @memcpy(out[o..o + a.len], a);
+            o += a.len;
+            out[o] = '\n';
+            o += 1;
+        }
+    }
+    return out;
+}
+
 fn kwPtr(allocator: std.mem.Allocator, keywords: ?[]const u8) ?[:0]u8 {
-    const kw = keywords orelse return null;
-    if (kw.len == 0) return null;
-    const buf = allocator.allocSentinel(u8, kw.len, 0) catch return null;
-    @memcpy(buf[0..kw.len], kw);
+    const normalized = normalizedBias(allocator, keywords) orelse return null;
+    defer allocator.free(normalized);
+    const buf = allocator.allocSentinel(u8, normalized.len, 0) catch return null;
+    @memcpy(buf[0..normalized.len], normalized);
     return buf;
 }
 
@@ -145,48 +227,62 @@ fn matchTerm(inner: []const u8, scan: usize, terms: []const []const u8) ?usize {
 }
 
 // Substitute dict terms inside the "text" field of an engine JSON doc,
-// preserving every other byte (and all JSON escaping). Returns an owned copy
-// either way — the no-dict path is a plain dupe.
+// preserving every other byte (and all JSON escaping). Plain lines and declared
+// aliases both match case-insensitively; every match emits the canonical form.
+// Returns an owned copy either way — the no-dict path is a plain dupe.
+fn textMatchesAt(inner: []const u8, scan: usize, text: []const u8) bool {
+    if (text.len == 0 or scan + text.len > inner.len) return false;
+    if (scan > 0 and isAlnum(inner[scan - 1])) return false;
+    if (scan + text.len < inner.len and isAlnum(inner[scan + text.len])) return false;
+    var k: usize = 0;
+    while (k < text.len) : (k += 1) {
+        if (asciiLower(inner[scan + k]) != asciiLower(text[k])) return false;
+    }
+    return true;
+}
+
+// Choose the longest canonical/alias match at this position. Longest-first is
+// behavior, not input ordering: multi-word entries win over their prefixes just
+// as they did in the plain newline format.
+fn matchDictTerm(inner: []const u8, scan: usize, terms: []const DictTerm) ?DictMatch {
+    var best: ?DictMatch = null;
+    for (terms, 0..) |term, ti| {
+        if (textMatchesAt(inner, scan, term.canonical)) {
+            if (best == null or term.canonical.len > best.?.matched_len) {
+                best = .{ .term = ti, .matched_len = term.canonical.len };
+            }
+        }
+        for (term.aliases[0..term.alias_count]) |alias| {
+            if (textMatchesAt(inner, scan, alias)) {
+                if (best == null or alias.len > best.?.matched_len) {
+                    best = .{ .term = ti, .matched_len = alias.len };
+                }
+            }
+        }
+    }
+    return best;
+}
+
 fn applyDict(allocator: std.mem.Allocator, json: []const u8, dict: ?[]const u8) []u8 {
     const d = dict orelse return allocator.dupe(u8, json) catch @panic("stt: OOM");
     if (d.len == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
     const span = jsonTextSpan(json) orelse return allocator.dupe(u8, json) catch @panic("stt: OOM");
     const inner = json[span.s..span.e];
 
-    var terms_buf: [64][]const u8 = undefined;
-    var nterms: usize = 0;
-    var it = std.mem.splitScalar(u8, d, '\n');
-    while (it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or nterms >= terms_buf.len) continue;
-        terms_buf[nterms] = line;
-        nterms += 1;
-    }
-    if (nterms == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
-    const terms = terms_buf[0..nterms];
-    // longest-first so multi-word entries win over their prefixes
-    var i: usize = 0;
-    while (i < nterms) : (i += 1) {
-        var j = i + 1;
-        while (j < nterms) : (j += 1) {
-            if (terms[j].len > terms[i].len) {
-                const t = terms[i];
-                terms[i] = terms[j];
-                terms[j] = t;
-            }
-        }
-    }
+    var terms_buf: [MAX_DICT_TERMS]DictTerm = undefined;
+    const terms = terms_buf[0..parseDictTerms(d, &terms_buf)];
+    if (terms.len == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
 
-    // pass 1: measure the substituted inner length — a case-only fix keeps
-    // the length, so "changed" is tracked by match, not by size
+    // pass 1: measure the substituted inner length. Match length and emitted
+    // length differ for aliases, so scan input spans while measuring canonicals.
     var scan: usize = 0;
     var inner_new: usize = 0;
     var any = false;
     while (scan < inner.len) {
-        if (matchTerm(inner, scan, terms)) |ti| {
+        if (matchDictTerm(inner, scan, terms)) |m| {
             any = true;
-            inner_new += terms[ti].len;
-            scan += terms[ti].len;
+            inner_new += terms[m.term].canonical.len;
+            scan += m.matched_len;
         } else {
             inner_new += 1;
             scan += 1;
@@ -200,11 +296,11 @@ fn applyDict(allocator: std.mem.Allocator, json: []const u8, dict: ?[]const u8) 
     var w: usize = span.s;
     scan = 0;
     while (scan < inner.len) {
-        if (matchTerm(inner, scan, terms)) |ti| {
-            const term = terms[ti];
-            @memcpy(j[w..w + term.len], term);
-            w += term.len;
-            scan += term.len;
+        if (matchDictTerm(inner, scan, terms)) |m| {
+            const canonical = terms[m.term].canonical;
+            @memcpy(j[w..w + canonical.len], canonical);
+            w += canonical.len;
+            scan += m.matched_len;
         } else {
             j[w] = inner[scan];
             w += 1;
@@ -213,18 +309,6 @@ fn applyDict(allocator: std.mem.Allocator, json: []const u8, dict: ?[]const u8) 
     }
     @memcpy(j[w..][0 .. json.len - span.e], json[span.e..]);
     return j;
-}
-
-fn parseTerms(dict: []const u8, buf: *[64][]const u8) usize {
-    var n: usize = 0;
-    var it = std.mem.splitScalar(u8, dict, '\n');
-    while (it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or n >= buf.len) continue;
-        buf[n] = line;
-        n += 1;
-    }
-    return n;
 }
 
 // Lowercased, byte-sorted copy of /usr/share/dict/words as one '\n'-joined
@@ -318,18 +402,20 @@ fn fuzzyFix(allocator: std.mem.Allocator, json: []const u8, dict: []const u8, wo
     const span = jsonTextSpan(json) orelse return allocator.dupe(u8, json) catch @panic("stt: OOM");
     const inner = json[span.s..span.e];
 
-    var tbuf: [64][]const u8 = undefined;
-    const nterms = parseTerms(dict, &tbuf);
+    var tbuf: [MAX_DICT_TERMS]DictTerm = undefined;
+    const nterms = parseDictTerms(dict, &tbuf);
     if (nterms == 0) return allocator.dupe(u8, json) catch @panic("stt: OOM");
 
-    // lowercase single-word terms for distance; keep originals for emit
+    // lowercase single-word canonicals for distance; keep originals for emit.
+    // Aliases are exact correction surface, not a reason to widen fuzzy matching.
     var lterm: [64][64]u8 = undefined;
     var llen: [64]usize = undefined;
     var oterm: [64][]const u8 = undefined;
     var olen: [64]usize = undefined;
     var nl: usize = 0;
     var maxTerm: usize = 0;
-    for (tbuf[0..nterms]) |t| {
+    for (tbuf[0..nterms]) |entry| {
+        const t = entry.canonical;
         if (nl >= 64) break;
         if (std.mem.indexOfAny(u8, t, " \t") != null) continue;
         if (t.len == 0 or t.len > 63) continue;
@@ -488,6 +574,28 @@ fn usedLen(buf: []const u8) usize {
     koru_allocator().free(eng.weights);
     koru_allocator().free(eng.words);
     std.heap.page_allocator.destroy(eng);
+}
+
+// ============================================================================
+// Dictionary test seam — exercise the shared correction pass without audio.
+// This is the same finishJson applied to engine output; it exists so the
+// correction contract can be pinned without synthesizing speech.
+// ============================================================================
+
+~pub tor dict.correct { json: string, dict: string } -> string<std/io:allocated!>
+
+~proc dict.correct|zig {
+    const alloc = koru_allocator();
+    const words = loadWords(alloc);
+    defer if (words) |w| alloc.free(w);
+    return finishJson(alloc, json, dict, if (words) |w| w else "");
+}
+
+~pub tor dict.bias { dict: string } -> string<std/io:allocated!>
+
+~proc dict.bias|zig {
+    const alloc = koru_allocator();
+    return normalizedBias(alloc, dict) orelse alloc.dupe(u8, "") catch @panic("stt: OOM");
 }
 
 // ============================================================================
