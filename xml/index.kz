@@ -1,0 +1,737 @@
+// @korulang/xml — a small, native XML reader for the subset SVG (and
+// friends) actually need. Zig inside a `.kz`, the same shape as
+// std/json's dom part: no C dependency, no FFI, compiled into the
+// caller's translation unit.
+//
+// Scope, deliberately:
+//   elements, attributes (single or double quoted), self-closing tags,
+//   character data, comments, CDATA, processing instructions, and a
+//   skipped DOCTYPE (internal subset included).
+//   Entities: the five named ones plus numeric &#NN; and &#xHH;.
+//   Anything else entity-shaped (&foo;, &#xZZ;, out-of-range or
+//   overflowing code points) passes through VERBATIM — nothing is
+//   substituted for input the reader does not understand.
+//   Namespaces: kept verbatim in the name ("svg:path"), not resolved.
+// Rejected on purpose: DTD validation, external entities, namespace
+// resolution, xml:base. If a document needs those, it is not this reader.
+//
+// Well-formedness is enforced, not assumed: mismatched or unmatched
+// close tags, a second root element, character data outside the root,
+// and unterminated markup all fail the parse — `parse` returns 0 and
+// `error-at` names the byte offset. There is no partial tree.
+//
+// Lifetime: one static arena per process. `xml.parse` resets it, so a
+// parsed document is valid until the next parse (the canvas path handles
+// make the same trade). That is enough for a document-per-frame surface
+// and keeps every accessor allocation-free.
+//
+// Handles are 1-based node indices; 0 means "no node".
+
+const std = @import("std");
+
+pub const MAX_BYTES: usize = 1 << 20; // decoded text arena
+pub const MAX_TAGS: usize = 1 << 16; // name bytes
+pub const MAX_NODES: usize = 8192;
+pub const MAX_ATTRS: usize = 32768;
+
+const Span = struct { off: usize, len: usize };
+
+const Attr = struct {
+    name_off: usize,
+    name_len: usize,
+    val_off: usize,
+    val_len: usize,
+};
+
+const Node = struct {
+    tag_off: usize,
+    tag_len: usize,
+    attr_first: usize,
+    attr_count: usize,
+    first_child: i32,
+    last_child: i32,
+    next: i32,
+    text_off: usize,
+    text_len: usize,
+    self_closing: bool,
+};
+
+var arena_buf: [MAX_BYTES]u8 = undefined;
+var arena_len: usize = 0;
+
+var tag_buf: [MAX_TAGS]u8 = undefined;
+var tag_len: usize = 0;
+
+var nodes: [MAX_NODES]Node = undefined;
+var node_n: usize = 0;
+
+var attrs: [MAX_ATTRS]Attr = undefined;
+var attr_n: usize = 0;
+
+var root_idx: i32 = -1;
+var err_at: usize = 0;
+
+fn reset() void {
+    arena_len = 0;
+    tag_len = 0;
+    node_n = 0;
+    attr_n = 0;
+    root_idx = -1;
+    err_at = 0;
+}
+
+fn isWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+fn skipWs(s: []const u8, i: *usize) void {
+    while (i.* < s.len and isWs(s[i.*])) i.* += 1;
+}
+
+fn isNameChar(c: u8) bool {
+    return !(isWs(c) or c == '>' or c == '/' or c == '=' or c == '<' or c == '"' or c == '\'');
+}
+
+fn pushArena(bytes: []const u8) !Span {
+    if (arena_len + bytes.len > MAX_BYTES) return error.OutOfArena;
+    const off = arena_len;
+    @memcpy(arena_buf[arena_len .. arena_len + bytes.len], bytes);
+    arena_len += bytes.len;
+    return .{ .off = off, .len = bytes.len };
+}
+
+fn pushTag(bytes: []const u8) !Span {
+    if (tag_len + bytes.len > MAX_TAGS) return error.OutOfTags;
+    const off = tag_len;
+    @memcpy(tag_buf[tag_len .. tag_len + bytes.len], bytes);
+    tag_len += bytes.len;
+    return .{ .off = off, .len = bytes.len };
+}
+
+fn hexVal(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+// Length of the UTF-8 encoding for a code point (1..4), 0 if invalid.
+fn utf8Len(cp: u32) usize {
+    if (cp < 0x80) return 1;
+    if (cp < 0x800) return 2;
+    if (cp < 0x10000) return 3;
+    if (cp <= 0x10FFFF) return 4;
+    return 0;
+}
+
+fn encodeUtf8(buf: []u8, cp: u32) usize {
+    const n = utf8Len(cp);
+    switch (n) {
+        1 => buf[0] = @intCast(cp),
+        2 => {
+            buf[0] = @intCast(0xC0 | (cp >> 6));
+            buf[1] = @intCast(0x80 | (cp & 0x3F));
+        },
+        3 => {
+            buf[0] = @intCast(0xE0 | (cp >> 12));
+            buf[1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+            buf[2] = @intCast(0x80 | (cp & 0x3F));
+        },
+        else => {
+            buf[0] = @intCast(0xF0 | (cp >> 18));
+            buf[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+            buf[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+            buf[3] = @intCast(0x80 | (cp & 0x3F));
+        },
+    }
+    return n;
+}
+
+// Copy s[start..end] into the arena, decoding entities. Returns the span.
+fn decodeInto(start: usize, end: usize, s: []const u8) !Span {
+    const off = arena_len;
+    var i = start;
+    while (i < end) {
+        if (s[i] != '&') {
+            if (arena_len + 1 > MAX_BYTES) return error.OutOfArena;
+            arena_buf[arena_len] = s[i];
+            arena_len += 1;
+            i += 1;
+            continue;
+        }
+        // entity
+        var j = i + 1;
+        while (j < end and s[j] != ';') j += 1;
+        if (j >= end) {
+            // unterminated: keep the ampersand literally
+            if (arena_len + 1 > MAX_BYTES) return error.OutOfArena;
+            arena_buf[arena_len] = '&';
+            arena_len += 1;
+            i += 1;
+            continue;
+        }
+        const ent = s[i + 1 .. j];
+        var cp: ?u32 = null;
+        if (std.mem.eql(u8, ent, "amp")) cp = '&'
+        else if (std.mem.eql(u8, ent, "lt")) cp = '<'
+        else if (std.mem.eql(u8, ent, "gt")) cp = '>'
+        else if (std.mem.eql(u8, ent, "quot")) cp = '"'
+        else if (std.mem.eql(u8, ent, "apos")) cp = '\''
+        else if (ent.len > 1 and ent[0] == '#') {
+            var v: u32 = 0;
+            var k: usize = 1;
+            var base: u32 = 10;
+            if (ent[1] == 'x' or ent[1] == 'X') {
+                base = 16;
+                k = 2;
+            }
+            var ok = k < ent.len;
+            while (k < ent.len and ok) : (k += 1) {
+                const h = hexVal(ent[k]) orelse {
+                    ok = false;
+                    break;
+                };
+                if (h >= base) {
+                    ok = false;
+                    break;
+                }
+                v = std.math.mul(u32, v, base) catch {
+                    ok = false;
+                    break;
+                };
+                v = std.math.add(u32, v, @as(u32, h)) catch {
+                    ok = false;
+                    break;
+                };
+            }
+            // out-of-range, surrogate, or overflowed code points are not
+            // characters — the entity passes through verbatim like any
+            // other unrecognised one
+            if (ok and (v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF))) ok = false;
+            if (ok) cp = v;
+        }
+        if (cp) |code| {
+            var tmp: [4]u8 = undefined;
+            const n = encodeUtf8(&tmp, code);
+            if (n == 0) return error.InvalidEntity;
+            if (arena_len + n > MAX_BYTES) return error.OutOfArena;
+            @memcpy(arena_buf[arena_len .. arena_len + n], tmp[0..n]);
+            arena_len += n;
+            i = j + 1;
+        } else {
+            // unknown entity: keep it verbatim
+            if (arena_len + (j - i + 1) > MAX_BYTES) return error.OutOfArena;
+            @memcpy(arena_buf[arena_len .. arena_len + (j - i + 1)], s[i .. j + 1]);
+            arena_len += j - i + 1;
+            i = j + 1;
+        }
+    }
+    return .{ .off = off, .len = arena_len - off };
+}
+
+fn newNode(tag: Span) !i32 {
+    if (node_n >= MAX_NODES) return error.OutOfNodes;
+    const idx: i32 = @intCast(node_n);
+    nodes[node_n] = .{
+        .tag_off = tag.off,
+        .tag_len = tag.len,
+        .attr_first = attr_n,
+        .attr_count = 0,
+        .first_child = -1,
+        .last_child = -1,
+        .next = -1,
+        .text_off = 0,
+        .text_len = 0,
+        .self_closing = false,
+    };
+    node_n += 1;
+    return idx;
+}
+
+fn appendText(node: i32, start: usize, end: usize, s: []const u8) !void {
+    if (node < 0) return;
+    const n = &nodes[@intCast(node)];
+    const span = try decodeInto(start, end, s);
+    if (n.text_len == 0) {
+        n.text_off = span.off;
+        n.text_len = span.len;
+    } else if (n.text_off + n.text_len == span.off) {
+        // contiguous with the previous run: extend
+        n.text_len += span.len;
+    } else {
+        // mixed content after a child element: first run wins (documented)
+    }
+}
+
+fn link(parent: i32, child: i32) void {
+    if (parent < 0) return;
+    const p = &nodes[@intCast(parent)];
+    if (p.last_child >= 0) {
+        nodes[@intCast(p.last_child)].next = child;
+    } else {
+        p.first_child = child;
+    }
+    p.last_child = child;
+}
+
+~pub tor parse { text: string<*> } -> i64
+
+~proc parse|zig {
+    reset();
+    const s = text;
+
+    var stack: [64]i32 = undefined;
+    var sp: usize = 0;
+    var cur: i32 = -1;
+    var i: usize = 0;
+
+    while (i < s.len) {
+        if (s[i] != '<') {
+            const start = i;
+            while (i < s.len and s[i] != '<') i += 1;
+            // skip whitespace-only runs
+            var all_ws = true;
+            for (s[start..i]) |c| {
+                if (!isWs(c)) {
+                    all_ws = false;
+                    break;
+                }
+            }
+            if (!all_ws) {
+                // character data outside the root element is not well-formed
+                if (cur < 0) {
+                    err_at = start;
+                    return 0;
+                }
+                appendText(cur, start, i, s) catch {
+                    err_at = start;
+                    return 0;
+                };
+            }
+            continue;
+        }
+
+        // '<'
+        if (i + 1 >= s.len) {
+            err_at = i;
+            return 0;
+        }
+
+        // comment
+        if (i + 4 <= s.len and std.mem.eql(u8, s[i .. i + 4], "<!--")) {
+            const end = std.mem.indexOfPos(u8, s, i + 4, "-->") orelse {
+                err_at = i;
+                return 0;
+            };
+            i = end + 3;
+            continue;
+        }
+
+        // CDATA
+        if (i + 9 <= s.len and std.mem.eql(u8, s[i .. i + 9], "<![CDATA[")) {
+            const end = std.mem.indexOfPos(u8, s, i + 9, "]]>") orelse {
+                err_at = i;
+                return 0;
+            };
+            if (cur >= 0) {
+                const n = &nodes[@intCast(cur)];
+                const span = pushArena(s[i + 9 .. end]) catch {
+                    err_at = i;
+                    return 0;
+                };
+                n.text_off = span.off;
+                n.text_len = span.len;
+            }
+            i = end + 3;
+            continue;
+        }
+
+        // DOCTYPE (skipped, internal subset aware; quotes respected so a
+        // ']' or '>' inside a literal cannot end the skip early)
+        if (i + 9 <= s.len and std.mem.eql(u8, s[i .. i + 9], "<!DOCTYPE")) {
+            var depth: usize = 0;
+            var quote: u8 = 0;
+            var closed = false;
+            while (i < s.len) : (i += 1) {
+                if (quote != 0) {
+                    if (s[i] == quote) quote = 0;
+                    continue;
+                }
+                if (s[i] == '"' or s[i] == '\'') {
+                    quote = s[i];
+                    continue;
+                }
+                if (s[i] == '[') depth += 1;
+                if (s[i] == ']') {
+                    if (depth > 0) depth -= 1;
+                }
+                if (s[i] == '>' and depth == 0) {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) {
+                err_at = i;
+                return 0;
+            }
+            continue;
+        }
+
+        // processing instruction
+        if (i + 1 < s.len and s[i + 1] == '?') {
+            const end = std.mem.indexOfPos(u8, s, i + 2, "?>") orelse {
+                err_at = i;
+                return 0;
+            };
+            i = end + 2;
+            continue;
+        }
+
+        // close tag — must match the innermost open element by name
+        if (s[i + 1] == '/') {
+            i += 2;
+            skipWs(s, &i);
+            const start = i;
+            while (i < s.len and isNameChar(s[i])) i += 1;
+            if (i == start) {
+                err_at = i;
+                return 0;
+            }
+            const cname = s[start..i];
+            skipWs(s, &i);
+            if (i >= s.len or s[i] != '>') {
+                err_at = i;
+                return 0;
+            }
+            i += 1;
+            if (sp == 0) {
+                err_at = start;
+                return 0;
+            }
+            const open = &nodes[@intCast(stack[sp - 1])];
+            if (!std.mem.eql(u8, tag_buf[open.tag_off .. open.tag_off + open.tag_len], cname)) {
+                err_at = start;
+                return 0;
+            }
+            sp -= 1;
+            cur = if (sp > 0) stack[sp - 1] else -1;
+            continue;
+        }
+
+        // open tag
+        i += 1;
+        skipWs(s, &i);
+        const start = i;
+        while (i < s.len and isNameChar(s[i])) i += 1;
+        if (i == start) {
+            err_at = i;
+            return 0;
+        }
+        const tag = pushTag(s[start..i]) catch {
+            err_at = start;
+            return 0;
+        };
+        const idx = newNode(tag) catch {
+            err_at = start;
+            return 0;
+        };
+
+        // link into the tree — exactly one root element is well-formed
+        if (cur >= 0) {
+            link(cur, idx);
+        } else {
+            if (root_idx >= 0) {
+                err_at = start;
+                return 0;
+            }
+            root_idx = idx;
+        }
+
+        var self_closing = false;
+        while (true) {
+            skipWs(s, &i);
+            if (i >= s.len) {
+                err_at = i;
+                return 0;
+            }
+            if (s[i] == '/') {
+                self_closing = true;
+                i += 1;
+                skipWs(s, &i);
+                if (i >= s.len or s[i] != '>') {
+                    err_at = i;
+                    return 0;
+                }
+                i += 1;
+                break;
+            }
+            if (s[i] == '>') {
+                i += 1;
+                break;
+            }
+            // attribute name
+            const an0 = i;
+            while (i < s.len and isNameChar(s[i])) i += 1;
+            if (i == an0) {
+                err_at = i;
+                return 0;
+            }
+            const aname = s[an0..i];
+            skipWs(s, &i);
+            if (i < s.len and s[i] == '=') {
+                i += 1;
+                skipWs(s, &i);
+                if (i >= s.len or (s[i] != '"' and s[i] != '\'')) {
+                    err_at = i;
+                    return 0;
+                }
+                const q = s[i];
+                i += 1;
+                const v0 = i;
+                while (i < s.len and s[i] != q) i += 1;
+                if (i >= s.len) {
+                    err_at = v0;
+                    return 0;
+                }
+                const v1 = i;
+                i += 1;
+
+                if (attr_n >= MAX_ATTRS) {
+                    err_at = v0;
+                    return 0;
+                }
+                const name_span = pushTag(aname) catch {
+                    err_at = an0;
+                    return 0;
+                };
+                const val_span = decodeInto(v0, v1, s) catch {
+                    err_at = v0;
+                    return 0;
+                };
+                attrs[attr_n] = .{
+                    .name_off = name_span.off,
+                    .name_len = name_span.len,
+                    .val_off = val_span.off,
+                    .val_len = val_span.len,
+                };
+                attr_n += 1;
+                nodes[@intCast(idx)].attr_count += 1;
+            } else {
+                // valueless attribute (not XML, but common in HTML-ish input)
+                if (attr_n >= MAX_ATTRS) {
+                    err_at = an0;
+                    return 0;
+                }
+                const name_span = pushTag(aname) catch {
+                    err_at = an0;
+                    return 0;
+                };
+                attrs[attr_n] = .{
+                    .name_off = name_span.off,
+                    .name_len = name_span.len,
+                    .val_off = arena_len,
+                    .val_len = 0,
+                };
+                attr_n += 1;
+                nodes[@intCast(idx)].attr_count += 1;
+            }
+        }
+
+        nodes[@intCast(idx)].self_closing = self_closing;
+        if (!self_closing) {
+            if (sp >= stack.len) {
+                err_at = i;
+                return 0;
+            }
+            stack[sp] = idx;
+            sp += 1;
+            cur = idx;
+        }
+    }
+
+    if (root_idx < 0) {
+        err_at = 0;
+        return 0;
+    }
+    return @as(i64, root_idx) + 1;
+}
+
+~pub tor free { } -> void
+
+~proc free|zig {
+    reset();
+}
+
+fn nodeAt(h: i64) ?*Node {
+    if (h <= 0) return null;
+    const idx: usize = @intCast(h - 1);
+    if (idx >= node_n) return null;
+    return &nodes[idx];
+}
+
+~pub tor tag { n: i64 } -> string
+
+~proc tag|zig {
+    const nd = nodeAt(n) orelse return "";
+    return tag_buf[nd.tag_off .. nd.tag_off + nd.tag_len];
+}
+
+~pub tor text { n: i64 } -> string
+
+~proc text|zig {
+    const nd = nodeAt(n) orelse return "";
+    if (nd.text_len == 0) return "";
+    return arena_buf[nd.text_off .. nd.text_off + nd.text_len];
+}
+
+~pub tor child-count { n: i64 } -> i64
+
+~proc child-count|zig {
+    const nd = nodeAt(n) orelse return 0;
+    var c: i32 = nd.first_child;
+    var k: i64 = 0;
+    while (c >= 0) : (c = nodes[@intCast(c)].next) {
+        k += 1;
+    }
+    return k;
+}
+
+~pub tor child { n: i64, i: i64 } -> i64
+
+~proc child|zig {
+    const nd = nodeAt(n) orelse return 0;
+    if (i < 0) return 0;
+    var c: i32 = nd.first_child;
+    var k: i64 = 0;
+    while (c >= 0) : (c = nodes[@intCast(c)].next) {
+        if (k == i) return @as(i64, c) + 1;
+        k += 1;
+    }
+    return 0;
+}
+
+~pub tor attr-count { n: i64 } -> i64
+
+~proc attr-count|zig {
+    const nd = nodeAt(n) orelse return 0;
+    return @intCast(nd.attr_count);
+}
+
+~pub tor attr-name { n: i64, i: i64 } -> string
+
+~proc attr-name|zig {
+    const nd = nodeAt(n) orelse return "";
+    if (i < 0 or @as(usize, @intCast(i)) >= nd.attr_count) return "";
+    const a = attrs[nd.attr_first + @as(usize, @intCast(i))];
+    return tag_buf[a.name_off .. a.name_off + a.name_len];
+}
+
+~pub tor attr-at { n: i64, i: i64 } -> string
+
+~proc attr-at|zig {
+    const nd = nodeAt(n) orelse return "";
+    if (i < 0 or @as(usize, @intCast(i)) >= nd.attr_count) return "";
+    const a = attrs[nd.attr_first + @as(usize, @intCast(i))];
+    return arena_buf[a.val_off .. a.val_off + a.val_len];
+}
+
+// Named lookup. Linear over the element's own attributes — SVG elements
+// carry a handful, and callers usually know the name they want.
+~pub tor attr { n: i64, key: string } -> string
+
+~proc attr|zig {
+    const nd = nodeAt(n) orelse return "";
+    var k: usize = 0;
+    while (k < nd.attr_count) : (k += 1) {
+        const a = attrs[nd.attr_first + k];
+        if (std.mem.eql(u8, tag_buf[a.name_off .. a.name_off + a.name_len], key)) {
+            return arena_buf[a.val_off .. a.val_off + a.val_len];
+        }
+    }
+    return "";
+}
+
+~pub tor error-at { } -> i64
+
+~proc error-at|zig {
+    return @intCast(err_at);
+}
+
+~pub tor node-count { } -> i64
+
+~proc node-count|zig {
+    return @intCast(node_n);
+}
+
+// ---------------------------------------------------------------------------
+// Zig-level accessors for sibling modules that walk the tree themselves
+// (the SVG scene mapper). Same data as the tors above, without the
+// event-handler marshalling.
+// ---------------------------------------------------------------------------
+
+pub fn hNode(h: i64) ?*Node {
+    return nodeAt(h);
+}
+
+pub fn hTag(h: i64) []const u8 {
+    const nd = nodeAt(h) orelse return "";
+    return tag_buf[nd.tag_off .. nd.tag_off + nd.tag_len];
+}
+
+pub fn hText(h: i64) []const u8 {
+    const nd = nodeAt(h) orelse return "";
+    if (nd.text_len == 0) return "";
+    return arena_buf[nd.text_off .. nd.text_off + nd.text_len];
+}
+
+pub fn hAttr(h: i64, key: []const u8) []const u8 {
+    const nd = nodeAt(h) orelse return "";
+    var k: usize = 0;
+    while (k < nd.attr_count) : (k += 1) {
+        const a = attrs[nd.attr_first + k];
+        if (std.mem.eql(u8, tag_buf[a.name_off .. a.name_off + a.name_len], key)) {
+            return arena_buf[a.val_off .. a.val_off + a.val_len];
+        }
+    }
+    return "";
+}
+
+pub fn hAttrCount(h: i64) i64 {
+    const nd = nodeAt(h) orelse return 0;
+    return @intCast(nd.attr_count);
+}
+
+pub fn hAttrName(h: i64, i: i64) []const u8 {
+    const nd = nodeAt(h) orelse return "";
+    if (i < 0 or @as(usize, @intCast(i)) >= nd.attr_count) return "";
+    const a = attrs[nd.attr_first + @as(usize, @intCast(i))];
+    return tag_buf[a.name_off .. a.name_off + a.name_len];
+}
+
+pub fn hAttrAt(h: i64, i: i64) []const u8 {
+    const nd = nodeAt(h) orelse return "";
+    if (i < 0 or @as(usize, @intCast(i)) >= nd.attr_count) return "";
+    const a = attrs[nd.attr_first + @as(usize, @intCast(i))];
+    return arena_buf[a.val_off .. a.val_off + a.val_len];
+}
+
+pub fn hChildCount(h: i64) i64 {
+    const nd = nodeAt(h) orelse return 0;
+    var c: i32 = nd.first_child;
+    var k: i64 = 0;
+    while (c >= 0) : (c = nodes[@intCast(c)].next) k += 1;
+    return k;
+}
+
+pub fn hChild(h: i64, i: i64) i64 {
+    const nd = nodeAt(h) orelse return 0;
+    if (i < 0) return 0;
+    var c: i32 = nd.first_child;
+    var k: i64 = 0;
+    while (c >= 0) : (c = nodes[@intCast(c)].next) {
+        if (k == i) return @as(i64, c) + 1;
+        k += 1;
+    }
+    return 0;
+}

@@ -1,0 +1,723 @@
+// @korulang/svg — draw a parsed SVG document (koru/xml handles) through
+// libs/canvas. The scene mapper from S11c: groups/transforms, rect, circle
+// (four cubic arcs), path with fill/stroke/opacity/evenodd.
+//
+// Callers must call `warm(f)` once before `render`: a TU only carries the
+// canvas event structs Koru code reaches, and this module calls them from
+// Zig (S11a finding).
+//
+// What is drawn: elements g/svg (recurse), rect, circle, path. Everything
+// else warns once per tag and is skipped. Paint syntax: fill/stroke accept
+// "#RGB", "#RGBA", "#RRGGBB", "#RRGGBBAA" and "none"; named colours and
+// rgb()/hsl()/url() paint are NOT supported and warn. Transforms:
+// translate, scale, rotate (with optional centre), skewX, skewY, matrix.
+// Path commands: M L H V C S Q T Z (absolute and relative). Arcs (A/a)
+// are NOT implemented — a path containing one is skipped with a warning,
+// never truncated mid-draw.
+//
+// Designed defaults (absent attributes, per SVG initial values):
+//   geometry (x/y/cx/cy/rx/ry/x/y/width/height) -> 0, opacity -> 1,
+//   stroke-width -> 1, stroke-opacity -> 1, fill-rule -> nonzero,
+//   paint (fill/stroke) absent or "none" -> transparent.
+//   Presentation attributes do NOT inherit: a <g fill="red"> does not
+//   paint its children. viewBox is not applied (warns once); the caller's
+//   scale/ox/oy are the only viewport transform. Group opacity is not
+//   applied (warns; it needs offscreen compositing to be correct).
+//
+// Malformed input is loud, never substituted: every unparseable number,
+// colour, transform or path warns once per distinct value on stderr and
+// the declaration falls back to its SVG initial value (or the element is
+// skipped where the spec puts it in error). Nothing renders "as if" the
+// bad input had been fine.
+~import libs/canvas
+~import koru/xml
+
+~pub tor render { doc: i64, f: *libs/canvas:Frame<frame>, scale: f64, ox: f64, oy: f64 } -> i64
+
+~proc render|zig {
+    const std = @import("std");
+    const x = koru_koru.koru_xml;
+    const c = koru_libs.koru_canvas;
+
+    const R = struct {
+        const M = [6]f64; // svg matrix(a b c d e f): a c e / b d f
+
+        // --- loud-failure plumbing -------------------------------------
+        // One stderr diagnostic per distinct warning, process-wide, so a
+        // per-frame render cannot flood. Past WARN_MAX distinct warnings
+        // the rest are counted and reported once at the end of render.
+        const WARN_MAX: usize = 48;
+        var warn_keys: [WARN_MAX]u64 = @splat(0);
+        var warn_count: usize = 0;
+        var warn_more: usize = 0;
+
+        fn warnDedup(key: []const u8, comptime fmt: []const u8, args: anytype) void {
+            const h = std.hash.Wyhash.hash(0, key);
+            for (warn_keys[0..warn_count]) |k| {
+                if (k == h) return;
+            }
+            if (warn_count >= WARN_MAX) {
+                warn_more += 1;
+                return;
+            }
+            warn_keys[warn_count] = h;
+            warn_count += 1;
+            std.debug.print(fmt, args);
+        }
+
+        fn clip(s: []const u8, n: usize) []const u8 {
+            return if (s.len > n) s[0..n] else s;
+        }
+
+        fn warnAttr(tag: []const u8, attr: []const u8, val: []const u8, comptime reason: []const u8) void {
+            var mb: [640]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "koru/svg: <{s}> {s}=\"{s}\" — {s}\n", .{ clip(tag, 64), clip(attr, 64), clip(val, 96), reason }) catch unreachable;
+            warnDedup(msg, "{s}", .{msg});
+        }
+
+        fn warnEl(tag: []const u8, comptime reason: []const u8) void {
+            var mb: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "koru/svg: <{s}> — {s}\n", .{ clip(tag, 64), reason }) catch unreachable;
+            warnDedup(msg, "{s}", .{msg});
+        }
+
+        fn warnPath(comptime reason: []const u8, d: []const u8) void {
+            var mb: [640]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "koru/svg: <path> d=\"{s}\" — {s}\n", .{ clip(d, 160), reason }) catch unreachable;
+            warnDedup(msg, "{s}", .{msg});
+        }
+
+        fn warnTransform(attr: []const u8, comptime reason: []const u8) void {
+            var mb: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "koru/svg: transform=\"{s}\" — {s}\n", .{ clip(attr, 200), reason }) catch unreachable;
+            warnDedup(msg, "{s}", .{msg});
+        }
+
+        fn trim(s: []const u8) []const u8 {
+            return std.mem.trim(u8, s, " \t\r\n");
+        }
+
+        fn isDig(ch: u8) bool {
+            return ch >= '0' and ch <= '9';
+        }
+
+        fn isSep(ch: u8) bool {
+            return ch == ' ' or ch == ',' or ch == '\n' or ch == '\t' or ch == '\r';
+        }
+
+        // SVG number grammar: [+-]? (digits [. digits?] | . digits) ([eE][+-]?digits)?
+        // Returns null on anything else — including "nan"/"inf"/hex, which
+        // std.fmt.parseFloat would otherwise accept.
+        fn svgNum(s: []const u8) ?f64 {
+            const t = trim(s);
+            var i: usize = 0;
+            if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
+            var digs = false;
+            while (i < t.len and isDig(t[i])) : (i += 1) digs = true;
+            if (i < t.len and t[i] == '.') {
+                i += 1;
+                while (i < t.len and isDig(t[i])) : (i += 1) digs = true;
+            }
+            if (!digs) return null;
+            if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
+                i += 1;
+                if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
+                var expDigs = false;
+                while (i < t.len and isDig(t[i])) : (i += 1) expDigs = true;
+                if (!expDigs) return null;
+            }
+            if (i != t.len) return null;
+            const v = std.fmt.parseFloat(f64, t) catch return null;
+            if (!std.math.isFinite(v)) return null;
+            return v;
+        }
+
+        // Numeric attribute. Absent -> dflt (the SVG initial value for that
+        // property — a designed default). Present but unparseable -> one
+        // warning and dflt: the declaration is dropped, which is what the
+        // SVG error model does — but loudly.
+        fn numAttr(el: i64, key: []const u8, dflt: f64) f64 {
+            const s = x.hAttr(el, key);
+            if (s.len == 0) return dflt;
+            return svgNum(s) orelse {
+                warnAttr(x.hTag(el), key, s, "is not an SVG number — declaration ignored, initial value used");
+                return dflt;
+            };
+        }
+
+        // Paint attribute -> rgba floats with element opacity applied.
+        // "" and "none" -> transparent (designed default). Unrecognised
+        // syntax -> warning + transparent: we do not substitute a guessed
+        // colour for paint we cannot parse.
+        fn paint(el: i64, key: []const u8, opacity: f64, out: *[4]f64) void {
+            out.* = .{ 0, 0, 0, 0 };
+            const s = trim(x.hAttr(el, key));
+            if (s.len == 0 or std.mem.eql(u8, s, "none")) return;
+            const hx = if (s[0] == '#') s[1..] else s;
+            var r: ?u8 = null;
+            var g: ?u8 = null;
+            var b: ?u8 = null;
+            var a: ?u8 = null;
+            if (hx.len == 3 or hx.len == 4) {
+                r = nib(hexDigit(hx[0])) orelse return badPaint(el, key, s);
+                g = nib(hexDigit(hx[1])) orelse return badPaint(el, key, s);
+                b = nib(hexDigit(hx[2])) orelse return badPaint(el, key, s);
+                a = if (hx.len == 4) nib(hexDigit(hx[3])) orelse return badPaint(el, key, s) else 255;
+            } else if (hx.len == 6 or hx.len == 8) {
+                r = byte(hexDigit(hx[0]), hexDigit(hx[1])) orelse return badPaint(el, key, s);
+                g = byte(hexDigit(hx[2]), hexDigit(hx[3])) orelse return badPaint(el, key, s);
+                b = byte(hexDigit(hx[4]), hexDigit(hx[5])) orelse return badPaint(el, key, s);
+                a = if (hx.len == 8) byte(hexDigit(hx[6]), hexDigit(hx[7])) orelse return badPaint(el, key, s) else 255;
+            } else {
+                return badPaint(el, key, s);
+            }
+            out.* = .{
+                @as(f64, @floatFromInt(r.?)) / 255.0,
+                @as(f64, @floatFromInt(g.?)) / 255.0,
+                @as(f64, @floatFromInt(b.?)) / 255.0,
+                (@as(f64, @floatFromInt(a.?)) / 255.0) * opacity,
+            };
+        }
+
+        fn hexDigit(ch: u8) ?u8 {
+            if (ch >= '0' and ch <= '9') return ch - '0';
+            if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+            if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+            return null;
+        }
+
+        fn nib(d: ?u8) ?u8 {
+            const v = d orelse return null;
+            return v * 17;
+        }
+
+        fn byte(hi: ?u8, lo: ?u8) ?u8 {
+            return (hi orelse return null) * 16 + (lo orelse return null);
+        }
+
+        fn badPaint(el: i64, key: []const u8, s: []const u8) void {
+            warnAttr(x.hTag(el), key, s, "is not a supported colour (#RGB/#RGBA/#RRGGBB/#RRGGBBAA/none only) — channel painted as none");
+        }
+
+        fn applyM(m: M, px: f64, py: f64) struct { x: f64, y: f64 } {
+            return .{ .x = m[0] * px + m[2] * py + m[4], .y = m[1] * px + m[3] * py + m[5] };
+        }
+
+        fn mul(m1: M, m2: M) M {
+            return .{
+                m1[0] * m2[0] + m1[2] * m2[1],
+                m1[1] * m2[0] + m1[3] * m2[1],
+                m1[0] * m2[2] + m1[2] * m2[3],
+                m1[1] * m2[2] + m1[3] * m2[3],
+                m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+                m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+            };
+        }
+
+        // Path-data number scanner. Handles sign-as-separator ("10-20" is
+        // two numbers) and exponents. Returns null when no valid number
+        // starts at i (i is then reset to just past the separators).
+        fn numTok(s: []const u8, i: *usize) ?f64 {
+            while (i.* < s.len and isSep(s[i.*])) i.* += 1;
+            const start = i.*;
+            if (i.* < s.len and (s[i.*] == '-' or s[i.*] == '+')) i.* += 1;
+            var digs = false;
+            while (i.* < s.len and isDig(s[i.*])) : (i.* += 1) digs = true;
+            if (i.* < s.len and s[i.*] == '.') {
+                i.* += 1;
+                while (i.* < s.len and isDig(s[i.*])) : (i.* += 1) digs = true;
+            }
+            if (!digs) {
+                i.* = start;
+                return null;
+            }
+            if (i.* < s.len and (s[i.*] == 'e' or s[i.*] == 'E')) {
+                const epos = i.*;
+                i.* += 1;
+                if (i.* < s.len and (s[i.*] == '-' or s[i.*] == '+')) i.* += 1;
+                var expDigs = false;
+                while (i.* < s.len and isDig(s[i.*])) : (i.* += 1) expDigs = true;
+                if (!expDigs) i.* = epos; // "1e" -> number is 1, 'e' stays for the command reader to reject
+            }
+            const v = std.fmt.parseFloat(f64, s[start..i.*]) catch return null;
+            if (!std.math.isFinite(v)) return null;
+            return v;
+        }
+
+        // Transform-arg readers over the inside of one function's parens.
+        fn tnumReq(args: []const u8, i: *usize) !f64 {
+            while (i.* < args.len and isSep(args[i.*])) i.* += 1;
+            if (i.* >= args.len) return error.MissingNumber;
+            return numTok(args, i) orelse error.MalformedNumber;
+        }
+
+        fn tnumOpt(args: []const u8, i: *usize) !?f64 {
+            while (i.* < args.len and isSep(args[i.*])) i.* += 1;
+            if (i.* >= args.len) return null;
+            const ch = args[i.*];
+            const canStart = isDig(ch) or ch == '+' or ch == '-' or ch == '.';
+            if (!canStart) return null;
+            return numTok(args, i) orelse error.MalformedNumber;
+        }
+
+        fn tExpectEnd(args: []const u8, i: *usize) !void {
+            while (i.* < args.len and isSep(args[i.*])) i.* += 1;
+            if (i.* < args.len) return error.ExtraArguments;
+        }
+
+        // translate(...), scale(...), rotate(...), skewX/Y(...), matrix(...)
+        // composed left to right, as SVG specifies. Strict: an argument
+        // list that does not match the function's arity, or a function
+        // name this mapper does not know, is an error — the caller warns
+        // and drops the whole transform attribute (SVG treats an invalid
+        // transform list as none).
+        fn parseTransform(attr: []const u8, m0: M) !M {
+            var acc = m0;
+            var i: usize = 0;
+            while (true) {
+                while (i < attr.len and isSep(attr[i])) i += 1;
+                if (i >= attr.len) break;
+                const name0 = i;
+                while (i < attr.len and attr[i] != '(') i += 1;
+                if (i >= attr.len) return error.MalformedTransform;
+                const name = trim(attr[name0..i]);
+                i += 1;
+                const arg0 = i;
+                while (i < attr.len and attr[i] != ')') i += 1;
+                if (i >= attr.len) return error.MalformedTransform;
+                const args = attr[arg0..i];
+                if (i < attr.len) i += 1;
+
+                var t: M = .{ 1, 0, 0, 1, 0, 0 };
+                var ai: usize = 0;
+                if (std.mem.eql(u8, name, "translate")) {
+                    const tx = try tnumReq(args, &ai);
+                    const ty = (try tnumOpt(args, &ai)) orelse 0;
+                    try tExpectEnd(args, &ai);
+                    t[4] = tx;
+                    t[5] = ty;
+                } else if (std.mem.eql(u8, name, "scale")) {
+                    const sx = try tnumReq(args, &ai);
+                    const sy = (try tnumOpt(args, &ai)) orelse sx;
+                    try tExpectEnd(args, &ai);
+                    t[0] = sx;
+                    t[3] = sy;
+                } else if (std.mem.eql(u8, name, "matrix")) {
+                    t[0] = try tnumReq(args, &ai);
+                    t[1] = try tnumReq(args, &ai);
+                    t[2] = try tnumReq(args, &ai);
+                    t[3] = try tnumReq(args, &ai);
+                    t[4] = try tnumReq(args, &ai);
+                    t[5] = try tnumReq(args, &ai);
+                    try tExpectEnd(args, &ai);
+                } else if (std.mem.eql(u8, name, "rotate")) {
+                    const deg = try tnumReq(args, &ai);
+                    const cx = try tnumOpt(args, &ai);
+                    const rad = deg * std.math.pi / 180.0;
+                    const co = @cos(rad);
+                    const si = @sin(rad);
+                    t[0] = co;
+                    t[1] = si;
+                    t[2] = -si;
+                    t[3] = co;
+                    if (cx) |ccx| {
+                        const ccy = try tnumReq(args, &ai);
+                        try tExpectEnd(args, &ai);
+                        // rotate about (ccx,ccy): T(c) * R * T(-c)
+                        const tc: M = .{ 1, 0, 0, 1, ccx, ccy };
+                        const tcinv: M = .{ 1, 0, 0, 1, -ccx, -ccy };
+                        t = mul(mul(tc, t), tcinv);
+                    } else {
+                        try tExpectEnd(args, &ai);
+                    }
+                } else if (std.mem.eql(u8, name, "skewX")) {
+                    const a = try tnumReq(args, &ai) * std.math.pi / 180.0;
+                    try tExpectEnd(args, &ai);
+                    t[2] = @tan(a);
+                } else if (std.mem.eql(u8, name, "skewY")) {
+                    const a = try tnumReq(args, &ai) * std.math.pi / 180.0;
+                    try tExpectEnd(args, &ai);
+                    t[1] = @tan(a);
+                } else {
+                    return error.UnsupportedTransform;
+                }
+                acc = mul(acc, t);
+            }
+            return acc;
+        }
+
+        fn circleInto(p: i64, mat: M, cx: f64, cy: f64, r: f64) void {
+            const k = 0.5522847498307936 * r;
+            const pts = [_][2]f64{
+                .{ cx + r, cy }, .{ cx + r, cy + k }, .{ cx + k, cy + r }, .{ cx, cy + r },
+                .{ cx - k, cy + r }, .{ cx - r, cy + k }, .{ cx - r, cy }, .{ cx - r, cy - k },
+                .{ cx - k, cy - r }, .{ cx, cy - r }, .{ cx + k, cy - r }, .{ cx + r, cy - k },
+                .{ cx + r, cy },
+            };
+            // affine image of the cubic approximation: transform every
+            // control point, so rotation and non-uniform scale stay correct
+            const p0 = applyM(mat, pts[0][0], pts[0][1]);
+            _ = c.path_move_event.handler(.{ .p = p, .x = p0.x, .y = p0.y });
+            var j: usize = 1;
+            while (j + 2 < pts.len) : (j += 3) {
+                const c1 = applyM(mat, pts[j][0], pts[j][1]);
+                const c2 = applyM(mat, pts[j + 1][0], pts[j + 1][1]);
+                const e = applyM(mat, pts[j + 2][0], pts[j + 2][1]);
+                _ = c.path_cubic_event.handler(.{ .p = p, .c1x = c1.x, .c1y = c1.y, .c2x = c2.x, .c2y = c2.y, .x = e.x, .y = e.y });
+            }
+            _ = c.path_close_event.handler(.{ .p = p });
+        }
+
+        fn rectInto(p: i64, mat: M, x0: f64, y0: f64, w: f64, h: f64) void {
+            const cs = [_][2]f64{ .{ x0, y0 }, .{ x0 + w, y0 }, .{ x0 + w, y0 + h }, .{ x0, y0 + h }, .{ x0, y0 } };
+            const p0 = applyM(mat, cs[0][0], cs[0][1]);
+            _ = c.path_move_event.handler(.{ .p = p, .x = p0.x, .y = p0.y });
+            var j: usize = 1;
+            while (j < cs.len) : (j += 1) {
+                const q = applyM(mat, cs[j][0], cs[j][1]);
+                _ = c.path_line_event.handler(.{ .p = p, .x = q.x, .y = q.y });
+            }
+            _ = c.path_close_event.handler(.{ .p = p });
+        }
+
+        // Shared tail for circle/rect/path: fill + stroke + draw.
+        fn drawShape(el: i64, fr: *c.Frame, p: i64, swScale: f64) void {
+            var op = numAttr(el, "opacity", 1.0);
+            if (op < 0.0 or op > 1.0) {
+                warnAttr(x.hTag(el), "opacity", x.hAttr(el, "opacity"), "outside [0,1] — clamped");
+                op = std.math.clamp(op, 0.0, 1.0);
+            }
+            var fill: [4]f64 = undefined;
+            var stroke: [4]f64 = undefined;
+            paint(el, "fill", op, &fill);
+            var sop = numAttr(el, "stroke-opacity", 1.0);
+            if (sop < 0.0 or sop > 1.0) {
+                warnAttr(x.hTag(el), "stroke-opacity", x.hAttr(el, "stroke-opacity"), "outside [0,1] — clamped");
+                sop = std.math.clamp(sop, 0.0, 1.0);
+            }
+            sop *= op;
+            paint(el, "stroke", sop, &stroke);
+            var sw = numAttr(el, "stroke-width", 1.0);
+            if (sw < 0.0) {
+                warnAttr(x.hTag(el), "stroke-width", x.hAttr(el, "stroke-width"), "negative — declaration ignored, initial value 1 used");
+                sw = 1.0;
+            }
+            sw *= swScale;
+            const eo: i64 = if (std.mem.eql(u8, x.hAttr(el, "fill-rule"), "evenodd")) 1 else 0;
+            _ = c.draw_path_event.handler(.{
+                .f = fr, .p = p,
+                .fr = fill[0], .fg = fill[1], .fb = fill[2], .fa = fill[3],
+                .sr = stroke[0], .sg = stroke[1], .sb = stroke[2], .sa = stroke[3], .sw = sw,
+                .join = 1, .cap = 1, .evenodd = eo,
+            });
+            _ = c.path_free_event.handler(.{ .p = p });
+        }
+
+        // the S11a d-parser, local. Strict: any malformed token, unknown
+        // command, or unsupported arc command fails the whole path — the
+        // caller warns and skips the element rather than drawing a
+        // silently truncated substitute.
+        fn buildPath(p: i64, d: []const u8, mat: M) !void {
+            var i: usize = 0;
+            var cx: f64 = 0;
+            var cy: f64 = 0;
+            var sx: f64 = 0;
+            var sy: f64 = 0;
+            var lcx: f64 = 0;
+            var lcy: f64 = 0;
+            var lqx: f64 = 0;
+            var lqy: f64 = 0;
+            var op: u8 = 0;
+
+            while (true) {
+                while (i < d.len and isSep(d[i])) i += 1;
+                if (i >= d.len) break;
+                const ch = d[i];
+                if ((ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z')) {
+                    op = ch;
+                    i += 1;
+                } else if (op == 'M') {
+                    op = 'L';
+                } else if (op == 'm') {
+                    op = 'l';
+                }
+                const rel = (op >= 'a' and op <= 'z');
+
+                switch (op) {
+                    'M', 'm' => {
+                        const x0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const y0 = numTok(d, &i) orelse return error.PathMalformed;
+                        cx = if (rel) cx + x0 else x0;
+                        cy = if (rel) cy + y0 else y0;
+                        sx = cx;
+                        sy = cy;
+                        const tp = applyM(mat, cx, cy);
+                        _ = c.path_move_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                    },
+                    'L', 'l' => {
+                        const x0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const y0 = numTok(d, &i) orelse return error.PathMalformed;
+                        cx = if (rel) cx + x0 else x0;
+                        cy = if (rel) cy + y0 else y0;
+                        const tp = applyM(mat, cx, cy);
+                        _ = c.path_line_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                    },
+                    'H', 'h' => {
+                        const x0 = numTok(d, &i) orelse return error.PathMalformed;
+                        cx = if (rel) cx + x0 else x0;
+                        const tp = applyM(mat, cx, cy);
+                        _ = c.path_line_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                    },
+                    'V', 'v' => {
+                        const y0 = numTok(d, &i) orelse return error.PathMalformed;
+                        cy = if (rel) cy + y0 else y0;
+                        const tp = applyM(mat, cx, cy);
+                        _ = c.path_line_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                    },
+                    'C', 'c' => {
+                        const c1x = numTok(d, &i) orelse return error.PathMalformed;
+                        const c1y = numTok(d, &i) orelse return error.PathMalformed;
+                        const c2x = numTok(d, &i) orelse return error.PathMalformed;
+                        const c2y = numTok(d, &i) orelse return error.PathMalformed;
+                        const x0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const y0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const ax = if (rel) cx + c1x else c1x;
+                        const ay = if (rel) cy + c1y else c1y;
+                        const bx = if (rel) cx + c2x else c2x;
+                        const by = if (rel) cy + c2y else c2y;
+                        cx = if (rel) cx + x0 else x0;
+                        cy = if (rel) cy + y0 else y0;
+                        lcx = bx;
+                        lcy = by;
+                        const ta = applyM(mat, ax, ay);
+                        const tb = applyM(mat, bx, by);
+                        const tp = applyM(mat, cx, cy);
+                        _ = c.path_cubic_event.handler(.{ .p = p, .c1x = ta.x, .c1y = ta.y, .c2x = tb.x, .c2y = tb.y, .x = tp.x, .y = tp.y });
+                    },
+                    'S', 's' => {
+                        const c2x = numTok(d, &i) orelse return error.PathMalformed;
+                        const c2y = numTok(d, &i) orelse return error.PathMalformed;
+                        const x0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const y0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const ax = 2.0 * cx - lcx;
+                        const ay = 2.0 * cy - lcy;
+                        const bx = if (rel) cx + c2x else c2x;
+                        const by = if (rel) cy + c2y else c2y;
+                        cx = if (rel) cx + x0 else x0;
+                        cy = if (rel) cy + y0 else y0;
+                        lcx = bx;
+                        lcy = by;
+                        const ta = applyM(mat, ax, ay);
+                        const tb = applyM(mat, bx, by);
+                        const tp = applyM(mat, cx, cy);
+                        _ = c.path_cubic_event.handler(.{ .p = p, .c1x = ta.x, .c1y = ta.y, .c2x = tb.x, .c2y = tb.y, .x = tp.x, .y = tp.y });
+                    },
+                    'Q', 'q' => {
+                        const qx = numTok(d, &i) orelse return error.PathMalformed;
+                        const qy = numTok(d, &i) orelse return error.PathMalformed;
+                        const x0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const y0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const ax = if (rel) cx + qx else qx;
+                        const ay = if (rel) cy + qy else qy;
+                        cx = if (rel) cx + x0 else x0;
+                        cy = if (rel) cy + y0 else y0;
+                        lqx = ax;
+                        lqy = ay;
+                        const tc = applyM(mat, ax, ay);
+                        const tq = applyM(mat, cx, cy);
+                        _ = c.path_quad_event.handler(.{ .p = p, .cx = tc.x, .cy = tc.y, .x = tq.x, .y = tq.y });
+                    },
+                    'T', 't' => {
+                        const x0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const y0 = numTok(d, &i) orelse return error.PathMalformed;
+                        const ax = 2.0 * cx - lqx;
+                        const ay = 2.0 * cy - lqy;
+                        cx = if (rel) cx + x0 else x0;
+                        cy = if (rel) cy + y0 else y0;
+                        lqx = ax;
+                        lqy = ay;
+                        const tc = applyM(mat, ax, ay);
+                        const tq = applyM(mat, cx, cy);
+                        _ = c.path_quad_event.handler(.{ .p = p, .cx = tc.x, .cy = tc.y, .x = tq.x, .y = tq.y });
+                    },
+                    'Z', 'z' => {
+                        _ = c.path_close_event.handler(.{ .p = p });
+                        cx = sx;
+                        cy = sy;
+                        op = 0; // Z takes no arguments — stray numbers must not re-fire it
+                    },
+                    'A', 'a' => return error.PathArc,
+                    else => return error.PathMalformed,
+                }
+            }
+        }
+
+        fn render(el: i64, fr: *c.Frame, m: M) void {
+            const tag = x.hTag(el);
+
+            // display/visibility are spec-correct silent skips: the
+            // element genuinely is not rendered.
+            if (std.mem.eql(u8, x.hAttr(el, "display"), "none")) return;
+            const vis = x.hAttr(el, "visibility");
+            if (std.mem.eql(u8, vis, "hidden") or std.mem.eql(u8, vis, "collapse")) return;
+
+            // transform applies to groups AND leaves — it was previously
+            // read only on groups, silently dropping leaf transforms.
+            var m2 = m;
+            const tattr = x.hAttr(el, "transform");
+            if (tattr.len > 0) {
+                m2 = parseTransform(tattr, m) catch blk: {
+                    warnTransform(tattr, "invalid or unsupported transform — attribute ignored (identity used)");
+                    break :blk m;
+                };
+            }
+            const axisAligned = (m2[1] == 0.0 and m2[2] == 0.0);
+
+            const isGroup = std.mem.eql(u8, tag, "g") or std.mem.eql(u8, tag, "svg");
+            if (isGroup) {
+                if (std.mem.eql(u8, tag, "svg")) {
+                    const vb = x.hAttr(el, "viewBox");
+                    if (vb.len > 0) {
+                        warnAttr(tag, "viewBox", vb, "not applied — rendering in user units; only scale/ox/oy position the document");
+                    }
+                }
+                const go = x.hAttr(el, "opacity");
+                if (go.len > 0) {
+                    const gv = numAttr(el, "opacity", 1.0);
+                    if (gv != 1.0) {
+                        warnAttr(tag, "opacity", go, "group opacity needs offscreen compositing — children rendered without it");
+                    }
+                }
+                const n = x.hChildCount(el);
+                var k: i64 = 0;
+                while (k < n) : (k += 1) render(x.hChild(el, k), fr, m2);
+                return;
+            }
+
+            const isRect = std.mem.eql(u8, tag, "rect");
+            const isCircle = std.mem.eql(u8, tag, "circle");
+            const isPath = std.mem.eql(u8, tag, "path");
+            if (!(isRect or isCircle or isPath)) {
+                warnEl(tag, "element not rendered — this mapper covers g/svg/rect/circle/path only");
+                return;
+            }
+
+            if (isRect) {
+                const rx = numAttr(el, "rx", 0.0);
+                const ry = numAttr(el, "ry", rx);
+                const x0 = numAttr(el, "x", 0.0);
+                const y0 = numAttr(el, "y", 0.0);
+                const w = numAttr(el, "width", 0.0);
+                const h = numAttr(el, "height", 0.0);
+                // negative geometry/radii are spec errors: the element is
+                // not rendered — say so rather than draw a mirrored shape
+                if (w < 0.0 or h < 0.0 or rx < 0.0 or ry < 0.0) {
+                    warnAttr(tag, "geometry", "", "negative width/height/rx/ry — element not rendered (spec error)");
+                    return;
+                }
+                if (rx != ry) {
+                    warnAttr(x.hTag(el), "ry", x.hAttr(el, "ry"), "elliptical corner radii unsupported — rx used");
+                }
+                if (rx == 0.0) {
+                    // sharp corners: emit as a path so arbitrary transforms
+                    // and stroke are both correct
+                    const ph = c.path_open_event.handler(.{});
+                    rectInto(ph, m2, x0, y0, w, h);
+                    const swScale = if (axisAligned) m2[0] else blk: {
+                        warnAttr(tag, "transform", tattr, "rotation/skew present — stroke-width drawn unscaled");
+                        break :blk 1.0;
+                    };
+                    drawShape(el, fr, ph, swScale);
+                    return;
+                }
+                if (!axisAligned) {
+                    warnAttr(tag, "transform", tattr, "rounded rect under rotation/skew cannot be drawn faithfully — element skipped");
+                    return;
+                }
+                if (w * m2[0] < 0.0 or h * m2[3] < 0.0) {
+                    warnAttr(tag, "transform", tattr, "mirrored rounded rect cannot be drawn faithfully — element skipped");
+                    return;
+                }
+                if (x.hAttr(el, "stroke").len > 0 and !std.mem.eql(u8, trim(x.hAttr(el, "stroke")), "none")) {
+                    warnAttr(tag, "stroke", x.hAttr(el, "stroke"), "stroke on a rounded rect is unsupported — fill only");
+                }
+                var fill: [4]f64 = undefined;
+                const op = numAttr(el, "opacity", 1.0);
+                paint(el, "fill", op, &fill);
+                const rp = applyM(m2, x0, y0);
+                _ = c.draw_roundrect_event.handler(.{
+                    .f = fr,
+                    .x = rp.x,
+                    .y = rp.y,
+                    .w = w * m2[0],
+                    .h = h * m2[3],
+                    .radius = rx * m2[0],
+                    .r = fill[0],
+                    .g = fill[1],
+                    .b = fill[2],
+                    .a = fill[3],
+                });
+                return;
+            }
+
+            if (isCircle) {
+                const cx = numAttr(el, "cx", 0.0);
+                const cy = numAttr(el, "cy", 0.0);
+                const r = numAttr(el, "r", 0.0);
+                if (r < 0.0) {
+                    warnAttr(tag, "r", x.hAttr(el, "r"), "negative radius — element not rendered (spec error)");
+                    return;
+                }
+                if (r == 0.0) return; // spec: zero radius disables rendering
+                const ph = c.path_open_event.handler(.{});
+                circleInto(ph, m2, cx, cy, r);
+                const swScale = if (axisAligned) m2[0] else blk: {
+                    warnAttr(tag, "transform", tattr, "rotation/skew present — stroke-width drawn unscaled");
+                    break :blk 1.0;
+                };
+                drawShape(el, fr, ph, swScale);
+                return;
+            }
+
+            // path
+            const d = x.hAttr(el, "d");
+            if (d.len == 0) return; // no path data — nothing to draw (spec)
+            const ph = c.path_open_event.handler(.{});
+            buildPath(ph, d, m2) catch |e| {
+                _ = c.path_free_event.handler(.{ .p = ph });
+                switch (e) {
+                    error.PathArc => warnPath("arc commands (A/a) are not implemented — element skipped, not truncated", d),
+                    else => warnPath("malformed path data — element skipped", d),
+                }
+                return;
+            };
+            const swScale = if (axisAligned) m2[0] else blk: {
+                warnAttr(tag, "transform", tattr, "rotation/skew present — stroke-width drawn unscaled");
+                break :blk 1.0;
+            };
+            drawShape(el, fr, ph, swScale);
+        }
+    };
+
+    R.render(doc, f, .{ scale, 0, 0, scale, ox, oy });
+    if (R.warn_more > 0) {
+        std.debug.print("koru/svg: {d} further distinct warnings suppressed\n", .{R.warn_more});
+    }
+    return x.hChildCount(doc);
+}
+
+
+// Force the canvas handlers this module reaches from Zig into the TU.
+~pub tor warm { f: *libs/canvas:Frame<frame> }
+
+~warm = libs/canvas:path.open() : wp
+    |> libs/canvas:path.move(p: wp, x: 0.0, y: 0.0)
+    |> libs/canvas:path.line(p: wp, x: 1.0, y: 0.0)
+    |> libs/canvas:path.quad(p: wp, cx: 1.0, cy: 1.0, x: 2.0, y: 0.0)
+    |> libs/canvas:path.cubic(p: wp, c1x: 0.0, c1y: 0.0, c2x: 1.0, c2y: 1.0, x: 2.0, y: 2.0)
+    |> libs/canvas:path.close(p: wp)
+    |> libs/canvas:draw.path(f, p: wp, fr: 0.0, fg: 0.0, fb: 0.0, fa: 0.0, sr: 0.0, sg: 0.0, sb: 0.0, sa: 0.0, sw: 0.0, join: 1, cap: 1, evenodd: 0)
+    |> libs/canvas:path.free(p: wp)
+    |> libs/canvas:draw.roundrect(f, x: -10.0, y: -10.0, w: 1.0, h: 1.0, radius: 0.0, r: 0.0, g: 0.0, b: 0.0, a: 0.0)
+    |> libs/canvas:transform.push(f, a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, g: 0.0)
+    |> libs/canvas:transform.pop(f)
