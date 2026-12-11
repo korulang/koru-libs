@@ -357,27 +357,27 @@
             // affine image of the cubic approximation: transform every
             // control point, so rotation and non-uniform scale stay correct
             const p0 = applyM(mat, pts[0][0], pts[0][1]);
-            _ = c.path_move_event.handler(.{ .p = p, .x = p0.x, .y = p0.y });
+            _ = c.path_move_event.handler(&.{ .p = p, .x = p0.x, .y = p0.y });
             var j: usize = 1;
             while (j + 2 < pts.len) : (j += 3) {
                 const c1 = applyM(mat, pts[j][0], pts[j][1]);
                 const c2 = applyM(mat, pts[j + 1][0], pts[j + 1][1]);
                 const e = applyM(mat, pts[j + 2][0], pts[j + 2][1]);
-                _ = c.path_cubic_event.handler(.{ .p = p, .c1x = c1.x, .c1y = c1.y, .c2x = c2.x, .c2y = c2.y, .x = e.x, .y = e.y });
+                _ = c.path_cubic_event.handler(&.{ .p = p, .c1x = c1.x, .c1y = c1.y, .c2x = c2.x, .c2y = c2.y, .x = e.x, .y = e.y });
             }
-            _ = c.path_close_event.handler(.{ .p = p });
+            _ = c.path_close_event.handler(&.{ .p = p });
         }
 
         fn rectInto(p: i64, mat: M, x0: f64, y0: f64, w: f64, h: f64) void {
             const cs = [_][2]f64{ .{ x0, y0 }, .{ x0 + w, y0 }, .{ x0 + w, y0 + h }, .{ x0, y0 + h }, .{ x0, y0 } };
             const p0 = applyM(mat, cs[0][0], cs[0][1]);
-            _ = c.path_move_event.handler(.{ .p = p, .x = p0.x, .y = p0.y });
+            _ = c.path_move_event.handler(&.{ .p = p, .x = p0.x, .y = p0.y });
             var j: usize = 1;
             while (j < cs.len) : (j += 1) {
                 const q = applyM(mat, cs[j][0], cs[j][1]);
-                _ = c.path_line_event.handler(.{ .p = p, .x = q.x, .y = q.y });
+                _ = c.path_line_event.handler(&.{ .p = p, .x = q.x, .y = q.y });
             }
-            _ = c.path_close_event.handler(.{ .p = p });
+            _ = c.path_close_event.handler(&.{ .p = p });
         }
 
         // Shared tail for circle/rect/path: fill + stroke + draw.
@@ -404,13 +404,13 @@
             }
             sw *= swScale;
             const eo: i64 = if (std.mem.eql(u8, x.hAttr(el, "fill-rule"), "evenodd")) 1 else 0;
-            _ = c.draw_path_event.handler(.{
+            _ = c.draw_path_event.handler(&.{
                 .f = fr, .p = p,
                 .fr = fill[0], .fg = fill[1], .fb = fill[2], .fa = fill[3],
                 .sr = stroke[0], .sg = stroke[1], .sb = stroke[2], .sa = stroke[3], .sw = sw,
                 .join = 1, .cap = 1, .evenodd = eo,
             });
-            _ = c.path_free_event.handler(.{ .p = p });
+            _ = c.path_free_event.handler(&.{ .p = p });
         }
 
         // the S11a d-parser, local. Strict: any malformed token, unknown
@@ -452,7 +452,7 @@
                         sx = cx;
                         sy = cy;
                         const tp = applyM(mat, cx, cy);
-                        _ = c.path_move_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                        _ = c.path_move_event.handler(&.{ .p = p, .x = tp.x, .y = tp.y });
                     },
                     'L', 'l' => {
                         const x0 = numTok(d, &i) orelse return error.PathMalformed;
@@ -460,19 +460,19 @@
                         cx = if (rel) cx + x0 else x0;
                         cy = if (rel) cy + y0 else y0;
                         const tp = applyM(mat, cx, cy);
-                        _ = c.path_line_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                        _ = c.path_line_event.handler(&.{ .p = p, .x = tp.x, .y = tp.y });
                     },
                     'H', 'h' => {
                         const x0 = numTok(d, &i) orelse return error.PathMalformed;
                         cx = if (rel) cx + x0 else x0;
                         const tp = applyM(mat, cx, cy);
-                        _ = c.path_line_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                        _ = c.path_line_event.handler(&.{ .p = p, .x = tp.x, .y = tp.y });
                     },
                     'V', 'v' => {
                         const y0 = numTok(d, &i) orelse return error.PathMalformed;
                         cy = if (rel) cy + y0 else y0;
                         const tp = applyM(mat, cx, cy);
-                        _ = c.path_line_event.handler(.{ .p = p, .x = tp.x, .y = tp.y });
+                        _ = c.path_line_event.handler(&.{ .p = p, .x = tp.x, .y = tp.y });
                     },
                     'C', 'c' => {
                         const c1x = numTok(d, &i) orelse return error.PathMalformed;
@@ -492,7 +492,7 @@
                         const ta = applyM(mat, ax, ay);
                         const tb = applyM(mat, bx, by);
                         const tp = applyM(mat, cx, cy);
-                        _ = c.path_cubic_event.handler(.{ .p = p, .c1x = ta.x, .c1y = ta.y, .c2x = tb.x, .c2y = tb.y, .x = tp.x, .y = tp.y });
+                        _ = c.path_cubic_event.handler(&.{ .p = p, .c1x = ta.x, .c1y = ta.y, .c2x = tb.x, .c2y = tb.y, .x = tp.x, .y = tp.y });
                     },
                     'S', 's' => {
                         const c2x = numTok(d, &i) orelse return error.PathMalformed;
@@ -510,7 +510,7 @@
                         const ta = applyM(mat, ax, ay);
                         const tb = applyM(mat, bx, by);
                         const tp = applyM(mat, cx, cy);
-                        _ = c.path_cubic_event.handler(.{ .p = p, .c1x = ta.x, .c1y = ta.y, .c2x = tb.x, .c2y = tb.y, .x = tp.x, .y = tp.y });
+                        _ = c.path_cubic_event.handler(&.{ .p = p, .c1x = ta.x, .c1y = ta.y, .c2x = tb.x, .c2y = tb.y, .x = tp.x, .y = tp.y });
                     },
                     'Q', 'q' => {
                         const qx = numTok(d, &i) orelse return error.PathMalformed;
@@ -525,7 +525,7 @@
                         lqy = ay;
                         const tc = applyM(mat, ax, ay);
                         const tq = applyM(mat, cx, cy);
-                        _ = c.path_quad_event.handler(.{ .p = p, .cx = tc.x, .cy = tc.y, .x = tq.x, .y = tq.y });
+                        _ = c.path_quad_event.handler(&.{ .p = p, .cx = tc.x, .cy = tc.y, .x = tq.x, .y = tq.y });
                     },
                     'T', 't' => {
                         const x0 = numTok(d, &i) orelse return error.PathMalformed;
@@ -538,10 +538,10 @@
                         lqy = ay;
                         const tc = applyM(mat, ax, ay);
                         const tq = applyM(mat, cx, cy);
-                        _ = c.path_quad_event.handler(.{ .p = p, .cx = tc.x, .cy = tc.y, .x = tq.x, .y = tq.y });
+                        _ = c.path_quad_event.handler(&.{ .p = p, .cx = tc.x, .cy = tc.y, .x = tq.x, .y = tq.y });
                     },
                     'Z', 'z' => {
-                        _ = c.path_close_event.handler(.{ .p = p });
+                        _ = c.path_close_event.handler(&.{ .p = p });
                         cx = sx;
                         cy = sy;
                         op = 0; // Z takes no arguments — stray numbers must not re-fire it
@@ -621,7 +621,7 @@
                 if (rx == 0.0) {
                     // sharp corners: emit as a path so arbitrary transforms
                     // and stroke are both correct
-                    const ph = c.path_open_event.handler(.{});
+                    const ph = c.path_open_event.handler(&.{});
                     rectInto(ph, m2, x0, y0, w, h);
                     const swScale = if (axisAligned) m2[0] else blk: {
                         warnAttr(tag, "transform", tattr, "rotation/skew present — stroke-width drawn unscaled");
@@ -645,7 +645,7 @@
                 const op = numAttr(el, "opacity", 1.0);
                 paint(el, "fill", op, &fill);
                 const rp = applyM(m2, x0, y0);
-                _ = c.draw_roundrect_event.handler(.{
+                _ = c.draw_roundrect_event.handler(&.{
                     .f = fr,
                     .x = rp.x,
                     .y = rp.y,
@@ -669,7 +669,7 @@
                     return;
                 }
                 if (r == 0.0) return; // spec: zero radius disables rendering
-                const ph = c.path_open_event.handler(.{});
+                const ph = c.path_open_event.handler(&.{});
                 circleInto(ph, m2, cx, cy, r);
                 const swScale = if (axisAligned) m2[0] else blk: {
                     warnAttr(tag, "transform", tattr, "rotation/skew present — stroke-width drawn unscaled");
@@ -682,9 +682,9 @@
             // path
             const d = x.hAttr(el, "d");
             if (d.len == 0) return; // no path data — nothing to draw (spec)
-            const ph = c.path_open_event.handler(.{});
+            const ph = c.path_open_event.handler(&.{});
             buildPath(ph, d, m2) catch |e| {
-                _ = c.path_free_event.handler(.{ .p = ph });
+                _ = c.path_free_event.handler(&.{ .p = ph });
                 switch (e) {
                     error.PathArc => warnPath("arc commands (A/a) are not implemented — element skipped, not truncated", d),
                     else => warnPath("malformed path data — element skipped", d),
